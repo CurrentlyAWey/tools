@@ -932,7 +932,7 @@ Melching (founder of I CAN Hack, former Head of openpilot at comma.ai, 3x DEF CO
 - FlexRay vehicles: requires FPGA-based MITM hardware due to TDMA scheduling.
 - SecOC vehicles: must extract per-vehicle signing keys first.
 
-### 7.2 VW Golf Mk6 EPS -- Complete ECU Exploitation (4-Part Blog Series)
+### 8.2 VW Golf Mk6 EPS -- Complete ECU Exploitation (4-Part Blog Series)
 
 **Target:** Electric Power Steering module, 2010 VW Golf Mk6 (PQ35 platform).
 
@@ -958,7 +958,7 @@ Melching (founder of I CAN Hack, former Head of openpilot at comma.ai, 3x DEF CO
 
 **Tools:** `github.com/I-CAN-hack/pq-flasher` (TP 2.0 module, KWP2000 module, dump/patch/flash scripts).
 
-### 7.3 Audi Q8 FlexRay Man-in-the-Middle (FPGA)
+### 8.3 Audi Q8 FlexRay Man-in-the-Middle (FPGA)
 
 **Challenge:** FlexRay uses time-division multiplexed scheduling. Cannot inject arbitrary frames like CAN. Must alter bits while frames are still on the wire.
 
@@ -970,7 +970,7 @@ Melching (founder of I CAN Hack, former Head of openpilot at comma.ai, 3x DEF CO
 
 **Tools:** `github.com/I-CAN-hack/flexray-interceptor` (FPGA VHDL), Saleae FlexRay decoder plugin.
 
-### 7.4 Toyota RAV4 Prime SecOC Key Extraction (2022-2024)
+### 8.4 Toyota RAV4 Prime SecOC Key Extraction (2022-2024)
 
 The most significant publicly documented automotive security research chain. Presented at Hardwear.io USA 2024, ScapyCon 24, Black Hat USA 2024.
 
@@ -1011,7 +1011,7 @@ The most significant publicly documented automotive security research chain. Pre
 - `github.com/I-CAN-hack/rh850-glitch` -- Voltage glitching notebooks for RH850 variants.
 - `crates.io/crates/automotive` -- Rust CAN interface crate supporting panda, Vector XL, SocketCAN, J2534.
 
-### 7.5 Threat Model Implications
+### 8.5 Threat Model Implications
 
 | Attack | Prerequisite | Impact | Repeatability |
 |--------|-------------|--------|---------------|
@@ -1027,7 +1027,7 @@ The most significant publicly documented automotive security research chain. Pre
 
 Curry (formerly Yuga Labs, founder of Palisade) led a team that disclosed vulnerabilities across 16+ OEMs affecting hundreds of millions of vehicles, demonstrating that the automotive attack surface extends far beyond CAN bus and firmware.
 
-### 8.1 Methodology
+### 9.1 Methodology
 
 **Phase 1 -- Reconnaissance:**
 - Subdomain enumeration of OEM web properties (owner portals, dealer portals, admin panels, API gateways).
@@ -1050,7 +1050,7 @@ Curry (formerly Yuga Labs, founder of Palisade) led a team that disclosed vulner
 - Dealer commands: vehicle enrollment, owner registration/demotion, ownership transfer.
 - Fleet commands: firmware update, device configuration, starter disable.
 
-### 8.2 Per-OEM Attack Chains
+### 9.2 Per-OEM Attack Chains
 
 **Kia (2024 -- "Round 2"):**
 1. Owner registration request sent to dealer endpoint at kiaconnect.kdealer.com -> generates dealer-level token.
@@ -1095,7 +1095,7 @@ Curry (formerly Yuga Labs, founder of Palisade) led a team that disclosed vulner
 - Remote commands: GPS, starter disable, firmware push.
 - **Most dangerous finding: could remotely immobilize 15.5M vehicles including emergency vehicles.**
 
-### 8.3 Vulnerability Class Summary
+### 9.3 Vulnerability Class Summary
 
 | Class | OEMs Affected |
 |-------|---------------|
@@ -1109,7 +1109,7 @@ Curry (formerly Yuga Labs, founder of Palisade) led a team that disclosed vulner
 | Mass assignment | Reviver digital license plates |
 | Privilege escalation via registration | Mercedes-Benz, Ferrari, Kia |
 
-### 8.4 Threat Model Relevance for OEM Security Teams
+### 9.4 Threat Model Relevance for OEM Security Teams
 
 Curry's work demonstrates that:
 1. **Telematics APIs are a primary attack surface** -- VIN-only authentication enables mass vehicle compromise.
@@ -1133,7 +1133,7 @@ Curry's work demonstrates that:
 
 Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob RF security and infotainment system exploitation.
 
-### 9.1 Key Fob Learning Code Exploitation
+### 10.1 Key Fob Learning Code Exploitation
 
 **CVE-2025-6029 (CVSS 9.4 Critical):** KIA vehicles sold in Ecuador (2022-2025, Soluto/Rio/Picanto) use aftermarket key fobs with **EV1527 chip** employing fixed learning codes instead of rolling codes.
 
@@ -1145,7 +1145,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 
 **CVE-2025-6030:** Same vulnerability in Autoeastern Smart Keyless Entry Systems.
 
-### 9.2 Head Unit Exploitation via Malicious PNG
+### 10.2 Head Unit Exploitation via Malicious PNG
 
 **Target:** 2024 KIA head unit running proprietary RTOS ("iRTOS").
 
@@ -1157,7 +1157,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 5. **DEF CON 33 (2025):** Demonstrated head unit compromise using malicious PNG file to bypass Secure Boot.
 6. **hack-iRTOS tool** (`github.com/revers3everything/hack-iRTOS`): post-exploitation framework for swapping visual assets in firmware images.
 
-### 9.3 Conference Presentations
+### 10.3 Conference Presentations
 
 | Conference | Year | Topic |
 |-----------|------|-------|
@@ -1167,7 +1167,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Kaspersky SAS | 2025 | KIA head unit findings |
 | RE//verse | 2026 | KIA head unit RTOS reversing |
 
-### 9.4 Threat Model Relevance
+### 10.4 Threat Model Relevance
 
 - **Aftermarket key fob testing:** OEMs should audit aftermarket/third-party key fob implementations in their supply chain, especially for regional markets where dealers install non-OEM parts.
 - **RTOS head unit testing:** Not all IVI systems run Linux/Android. Proprietary RTOS firmware requires bare-metal RE skills (no filesystem, no standard libraries).
