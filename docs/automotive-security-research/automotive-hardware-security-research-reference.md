@@ -13,11 +13,15 @@ A practitioner's reference for hardware security researchers working in automoti
 5. [Secure Boot Bypasses and Hardware Defeats (Dennis Giese)](#5-secure-boot-bypasses-and-hardware-defeats-dennis-giese)
 6. [RFID/NFC Wireless Security (Christian Herrmann)](#6-rfidnfc-wireless-security-christian-herrmann)
 7. [Bluetooth Security Research](#7-bluetooth-security-research)
-8. [CAN Bus and Automotive Protocol Research (Willem Melching)](#8-can-bus-and-automotive-protocol-research-willem-melching)
+8. [CAN Bus and Automotive Protocol Research](#8-can-bus-and-automotive-protocol-research)
 9. [Automotive Web/API Attack Surface (Sam Curry)](#9-automotive-webapi-attack-surface-sam-curry)
 10. [Automotive RF and Head Unit Research (Danilo Erazo)](#10-automotive-rf-and-head-unit-research-danilo-erazo)
-11. [Equipment Reference](#11-equipment-reference)
-12. [Threat Modeling Integration](#12-threat-modeling-integration)
+11. [LIN Bus Security Research](#11-lin-bus-security-research)
+12. [Automotive Ethernet Security](#12-automotive-ethernet-security)
+13. [Zonal ECU Architecture Security](#13-zonal-ecu-architecture-security)
+14. [EVSE/Charging Infrastructure Attack Methodology](#14-evsecharging-infrastructure-attack-methodology)
+15. [Equipment Reference](#15-equipment-reference)
+16. [Threat Modeling Integration](#16-threat-modeling-integration)
 
 ---
 
@@ -1021,6 +1025,142 @@ The most significant publicly documented automotive security research chain. Pre
 | UDS seed-key brute force | CAN access | Diagnostic mode entry | Model-specific, depends on algorithm weakness |
 | Bootloader unsigned payload | CAN access + knowledge of flash procedure | Arbitrary code execution | Model-specific |
 
+### 8.6 Foundational CAN Bus Security Research (Miller & Valasek)
+
+**2013 -- Direct CAN Injection (DARPA-funded, DEF CON 21):**
+
+Publication: "Adventures in Automotive Networks and Control Units" (IOActive white paper). Targets: 2010 Toyota Prius and 2010 Ford Escape.
+
+Hardware: Laptop connected via OBD-II CAN transceiver; gamepad for interactive control. Researchers modified ECU controller firmware by introducing custom program code.
+
+Attack chain (physical access): OBD-II → CAN bus injection → spoofed arbitration IDs for target ECUs. Demonstrated: engine kill, brake disable, speedometer manipulation, steering seizure (via parking assist EPS on Prius -- electric power steering motor accepted CAN commands when parking assist was active), instrument cluster manipulation. Full technical detail including specific CAN arbitration IDs and payloads per vehicle in the IOActive PDF.
+
+No CVEs assigned; physical-access research on unpatched OEM firmware.
+
+**2015 -- Remote Exploitation of Jeep Cherokee (Black Hat USA 2015 / DEF CON 23):**
+
+The most consequential automotive security disclosure. Attack chain:
+
+1. **Cellular entry:** Uconnect infotainment (Harman, QNX) reachable over Sprint cellular network. Scanned Sprint's IP range to find Uconnect head units.
+2. **Head unit compromise:** Exploited open D-Bus service accepting unauthenticated commands → code execution on head unit.
+3. **Gateway reflash:** Used D-Bus interface between OMAP chip (QNX/infotainment) and V850 chip (CAN gateway) to reflash V850 firmware.
+4. **CAN injection:** Modified V850 firmware forwarded arbitrary CAN messages onto vehicle CAN buses.
+
+Demonstrated: HVAC, radio, wipers, transmission (neutral at speed), steering (low speed via EPS), brake disable (via diagnostic messages -- most ECUs ignore above ~5 mph), instrument cluster.
+
+**Recall:** FCA recalled 1.4 million vehicles (2013-2015 Ram, 2014-2015 Durango/Grand Cherokee/Cherokee, 2015 Chrysler 200/300/Charger/Challenger/Viper) with 8.4-inch Uconnect touchscreens. Owners received USB firmware updates.
+
+**2016 follow-up (Black Hat USA 2016):** Bypassed patched firmware by infecting an onboard ECU, then sent spoofed CAN messages with manipulated message counters to override rolling-counter checks, enabling steering and braking control at highway speed.
+
+**OEM test guidance:** Scan cellular-facing interfaces for open services/ports. Audit D-Bus policies on QNX/Linux head units. Verify CAN gateway firmware cannot be reflashed from application processor without cryptographic authentication. Test safety-critical ECUs reject diagnostic messages at speed.
+
+### 8.7 Foundational Remote Attack Vectors (Koscher & Checkoway, UCSD/UW)
+
+**2010 -- "Experimental Security Analysis of a Modern Automobile" (IEEE S&P 2010):**
+
+Authors: Karl Koscher, Alexei Czeskis, Franziska Roesner, Shwetak Patel, Tadayoshi Kohno et al.
+
+Custom tool: **CARSHARK** -- CAN bus analyzer and packet injector via OBD-II. Lab testing on bench ECUs; road testing used 802.11 ad-hoc link from a trailing car to a laptop connected to the test vehicle's OBD-II.
+
+Methodology: Systematic fuzzing of CAN arbitration IDs -- sent random payloads to every reachable ID and recorded ECU responses. Demonstrated: engine kill, brake disable, door lock/unlock, instrument cluster manipulation, HVAC control. Vehicle anonymized as "2009 medium sedan" (later identified as Chevrolet Impala).
+
+**2011 -- "Comprehensive Experimental Analyses of Automotive Attack Surfaces" (USENIX Security 2011):**
+
+Moved from physical to remote attack vectors:
+- **(a) Bluetooth:** Pairing exploit on infotainment stack → code execution.
+- **(b) Malicious WMA on CD:** Exploited media player parser → code execution on head unit.
+- **(c) Cellular/telematics:** Called the telematics unit's cellular number, exploited vulnerability in AT command handler → shell access, then pivoted to CAN bus through telematics CAN connection.
+- **(d) Compromised mechanic's tool via OBD-II.**
+
+From any entry point, replayed CARSHARK attacks from the 2010 paper.
+
+**OEM test guidance:** Fuzz every external interface (Bluetooth, USB media, cellular AT commands, WiFi). Verify telematics ECU CAN connection is filtered/gateway-protected. Test media parsers with malformed files. Ensure Bluetooth stack hardened against pairing exploits.
+
+### 8.8 Remote Tesla Exploitation (Keen Security Lab, Tencent)
+
+**2016 -- Tesla Model S Remote Exploit (Black Hat USA 2017, CISA ICSA-16-341-01):**
+
+Attack chain:
+1. Rogue WiFi AP named "Tesla Guest" (SSID used at Tesla service centers/Superchargers -- car auto-joins).
+2. Exploited WebKit browser vulnerability → code execution in browser sandbox.
+3. Kernel escalation via CVE-2013-6282 (missing access check in ARM kernel get_user/put_user -- present in NVIDIA Tegra BSP).
+4. From Linux root on CIC (Center Information Computer), pivoted to gateway ECU -- firmware validation weakness allowed unsigned firmware flash.
+5. Gateway compromised → arbitrary CAN message injection.
+
+Demonstrated: door unlock, mirror fold, trunk open, braking while driving, instrument cluster control. All firmware before v7.1 (2.36.31) affected. Tesla patched within 10 days via OTA.
+
+**2017 -- Code Signing Bypass (Black Hat USA 2018):**
+
+After 2016 patch, Tesla added code signing to gateway firmware. Keen found zero-day (CVE-2017-9983) to bypass code-signing mechanism. Chain: browser exploit → kernel escalation → code-signing bypass on gateway → CAN bus → body control module → Autopilot ECU access. First demonstrated remote compromise of an Autopilot ECU.
+
+**2020 -- WiFi Stack Exploit:** Exploited WiFi firmware stack on Model S, different entry point than browser chain.
+
+**OEM test guidance:** Verify code-signing covers entire update chain (payload AND updater). Audit kernel BSP for known CVEs in vendor forks. Gateway should enforce mutual authentication, not just signature checks. Browser sandbox escape mitigations. Autopilot/ADAS ECUs on isolated CAN segment with strict gateway filtering.
+
+### 8.9 CAN Security Testing Frameworks
+
+**CANalyzat0r (SCHUTZWERK, GPL-3.0):** Python/Qt GUI. Modules: packet sniffing with filtering, interactive replay, fuzzing (random/brute-force/mutation), UDS scanning, CAN FD support. Hardware: USB2CAN, PCAN-USB Pro FD. Key methodology: splice directly into CAN bus segment (bypassing diagnostic gateway filtering), then enumerate, fuzz, replay. Testable against ICSim (Instrument Cluster Simulator).
+
+**Caring Caribou (GPL-3.0):** Python CLI, the "nmap of car hacking." Modules: UDS discovery/scanning (ISO 14229), ISO-TP (ISO 15765-2), XCP (ECU memory dump), CAN fuzzing (random/brute/mutate/replay), DCM file support. Methodology:
+```
+cc.py uds discovery                  # find active UDS endpoints
+cc.py uds services                   # enumerate supported services
+cc.py uds security_seed              # test SecurityAccess
+cc.py xcp dump                       # extract ECU memory
+```
+
+**SavvyCAN:** Qt-based GUI (C++), cross-platform. Multi-device capture (SocketCAN, PeakCAN, Vector, J2534), DBC signal decoding, J1939 PGN support, graphing, ASCII pattern search (VINs), frame transmission, log replay, fuzzing.
+
+**python-can / can-isotp / udsoncan:** The Python library stack underpinning most custom CAN security scripts. python-can abstracts hardware; can-isotp handles multi-frame transport; udsoncan implements the full UDS service layer.
+
+### 8.10 UDS (Unified Diagnostic Services) Security
+
+**SecurityAccess (Service 0x27) Structural Weaknesses:**
+
+The seed-key mechanism in ISO 14229 service 0x27 has well-documented flaws:
+
+- **Static/short seeds:** Brute-forcing 2-byte seed/key pairs by repeatedly requesting seeds. Anti-brute-force timing delays (escalating lockouts after N failed attempts) are the only mitigation, often poorly implemented.
+- **Weak key derivation:** Common patterns: key = seed XOR constant, key = bitwise complement (seed XOR 0xFF), key = seed + constant, linear transformations. Observed in the wild and recoverable from seed-key pair accumulation.
+- **Passive sniffing:** CAN is broadcast; any node observes seed-key exchanges. Accumulating pairs enables algorithm recovery.
+- **No session prerequisite:** Some ECUs allow SecurityAccess without Extended Diagnostic Session (0x10 02), or respond to broadcast ID 0x7DF.
+
+**Reflashing attacks:** Once SecurityAccess bypassed, services 0x34 (RequestDownload), 0x36 (TransferData), 0x37 (RequestTransferExit) allow firmware upload. Demonstrated on battery management system ECUs.
+
+**ISO 14229 Authentication (Service 0x29):** Added in the 2020 revision to address 0x27's structural limits. Uses PKI-based challenge-response instead of symmetric seed-key. Adoption still limited in production vehicles.
+
+**Tools:**
+- `github.com/mfattahi1/security-access-bruteforce` -- tests common weak derivations.
+- Caring Caribou `uds security_seed` -- automates seed collection.
+- udsoncan library -- full 0x27 handshake programmatically.
+
+### 8.11 CAN FD Security Implications
+
+CAN FD (ISO 11898-1:2015) increases payload from 8 to 64 bytes and bit rate to up to 8 Mbit/s in data phase.
+
+**Inherited vulnerabilities:** Retains CAN's broadcast architecture, lacks native authentication/encryption, same arbitration scheme. All classic CAN attacks (spoofing, replay, injection, bus-off) apply directly.
+
+**Larger payload trade-offs:** 64-byte payload enables in-band MACs (AUTOSAR SecOC truncated CMAC alongside signal data without separate authentication frame), impractical in 8-byte classic CAN. However, a single injected frame carries more malicious data.
+
+**Higher throughput DoS:** Faster data phase means more effective bus flooding. Timing-based anomaly detection must recalibrate for variable bit rates (arbitration at classic speed, data at higher speed).
+
+**SecOC on CAN FD:** AUTOSAR SecOC designed for CAN FD. Adds freshness value and truncated MAC per PDU. Minimum 24-bit truncated CMAC per AUTOSAR recommendation.
+
+No CAN FD-specific CVEs assigned. Attack surface structurally identical to classic CAN; differences are quantitative (throughput, payload size) rather than new vulnerability classes.
+
+### 8.12 Updated Threat Model (CAN/FlexRay/UDS)
+
+| Attack | Prerequisite | Impact | Repeatability |
+|--------|-------------|--------|---------------|
+| CAN injection (pre-SecOC) | OBD-II physical access | Full vehicle control | Any vehicle, any time |
+| Remote CAN via cellular | Cellular-facing service vulnerability | Full vehicle control | Fleet-wide until patched (Miller/Valasek 1.4M) |
+| Remote CAN via WiFi/browser | Rogue AP + browser + kernel exploit | Full vehicle control | Fleet-wide until OTA (Keen Tesla) |
+| FlexRay MITM | Custom FPGA hardware + physical access | Full steering control | Per-vehicle hardware placement |
+| SecOC key extraction | One-time firmware dump (fault injection) + CAN | Bypass message authentication | Per-vehicle after initial research |
+| UDS seed-key brute force | CAN access | Diagnostic mode entry | Model-specific, depends on algorithm weakness |
+| UDS reflashing | SecurityAccess bypass + CAN | Arbitrary code execution | Model-specific |
+| Bootloader unsigned payload | CAN access + flash procedure knowledge | Arbitrary code execution | Model-specific |
+| CAN FD DoS flooding | Bus access | Service denial, ADAS degradation | Any CAN FD vehicle |
+
 ---
 
 ## 9. Automotive Web/API Attack Surface (Sam Curry)
@@ -1175,9 +1315,395 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 
 ---
 
-## 11. Equipment Reference
+## 11. LIN Bus Security Research
 
-### 11.1 Logic Analyzers
+### 11.1 Protocol Fundamentals and Security Properties
+
+LIN (Local Interconnect Network) is a single-wire, master-slave serial bus operating at up to 19.2 kbaud. Used for low-bandwidth body electronics: seat position, mirror adjustment, rain sensors, ambient light sensors, window controls, door locks, interior lighting, wiper control.
+
+**No security by design:**
+- No authentication: any node can transmit on the wire.
+- No encryption: all data in plaintext.
+- No message integrity checking (beyond 8-bit checksum).
+- Master-slave architecture: master sends header (sync break + sync byte + PID), addressed slave fills data response.
+- Single wire (battery-referenced signaling): easy to tap with a single probe.
+
+**Diagnostic frames:** IDs 0x3C (master request) and 0x3D (slave response) carry UDS-like diagnostic transport. NAD (Node Address for Diagnostics) identifies target nodes.
+
+### 11.2 Published LIN Attack Research
+
+**Takahashi, Matsumoto, Goto (IPSJ, 2017) -- LIN Bus Attack Categories:**
+
+Three attack classes demonstrated:
+1. **Response collision:** Rogue node responds simultaneously with legitimate slave, corrupting data. Causes master to read incorrect sensor values.
+2. **Header collision:** Rogue node transmits headers simultaneously with master, disrupting bus scheduling.
+3. **Master impersonation:** Rogue node sends headers when legitimate master is silent, soliciting slave responses or injecting spoofed commands.
+
+**Ernst & Michaels (2018) -- Rogue Master Attacks:** Demonstrated that a rogue master on the LIN bus can schedule arbitrary frame transmissions, effectively taking full control of all slave nodes on that bus segment.
+
+**BB-FAST (2025) -- LIN-Specific UDS Fuzzing Framework:** First published fuzzer specifically targeting UDS over LIN diagnostic transport (IDs 0x3C/0x3D). Tests edge cases in LIN diagnostic implementations including malformed NAD values, oversized transport frames, and rapid session switching.
+
+### 11.3 LIN Attack Methodology
+
+**Hardware requirements:**
+- PEAK PLIN-USB (~$200) or Vector VN series for standard LIN access.
+- comma.ai panda (supports LIN via K-line/LIN transceiver).
+- Arduino + MCP2003/TJA1020 LIN transceiver (~$10) for injection (github.com/idzeravianka/linbus).
+- BUSMASTER (open-source, supports LIN frames).
+
+**Attack chain:**
+1. **Physical access:** LIN buses accessible behind interior panels (door modules, seat modules, roof module). Often on same connector as CAN at ECU level.
+2. **Bus enumeration:** Send diagnostic master requests (ID 0x3C) with NAD scan (0x01-0x7F) to discover all slaves.
+3. **Traffic capture:** Record normal operation, identify frame IDs and their slave assignments.
+4. **Injection attacks:**
+   - **Go-to-sleep DoS:** Master request with go-to-sleep command (NAD 0x00, PCI 0x00) puts all slaves to sleep.
+   - **Response spoofing:** Race the legitimate slave to respond to master header first.
+   - **Diagnostic abuse:** Use diagnostic frames to reprogram slave configuration (e.g., seat position limits, wiper parameters).
+   - **UDS over LIN:** If SecurityAccess is weak or absent on LIN slaves, use 0x34/0x36/0x37 to reflash.
+
+### 11.4 Safety-Adjacent Impact Scenarios
+
+LIN controls safety-adjacent (not safety-critical) functions:
+- **Seat occupancy sensor → airbag deployment:** Spoofed seat weight sensor data could cause airbag system to classify occupant incorrectly.
+- **Rain sensor → wiper control:** False rain detection triggers wipers, driver distraction.
+- **Ambient light sensor → headlights:** Spoofed light level could prevent automatic headlamp activation.
+- **Mirror position → blind spot:** Incorrect mirror auto-adjustment after seat memory recall.
+
+These are not direct safety-critical paths but represent defense-in-depth failures that compound with other attack vectors.
+
+### 11.5 LIN Threat Model
+
+| Attack | Prerequisite | Impact | Repeatability |
+|--------|-------------|--------|---------------|
+| Go-to-sleep DoS | Physical LIN wire access | All slaves on bus segment offline | Any LIN bus, any time |
+| Response collision | Physical access + timing | Corrupted sensor readings | Probabilistic, depends on timing |
+| Master impersonation | Physical access | Full control of slave nodes | Any LIN bus, reliable |
+| Diagnostic reprogramming | LIN access + weak SecurityAccess | Modified slave firmware/config | Per-ECU, depends on security |
+| Sensor spoofing | Physical access | Incorrect safety-adjacent decisions | Per-function, reliable |
+
+---
+
+## 12. Automotive Ethernet Security
+
+### 12.1 Protocol Stack and Attack Surface
+
+Automotive Ethernet uses 100BASE-T1 (BroadR-Reach, 100 Mbps) and 1000BASE-T1 (1 Gbps) over single unshielded twisted pair. Standard TCP/IP stack above the PHY layer. Primary protocols:
+
+**SOME/IP (Scalable service-Oriented MiddlewarE over IP):**
+- Service-oriented architecture for inter-ECU communication.
+- **No built-in authentication or encryption** in base specification.
+- Service Discovery (SD) uses UDP multicast 224.224.224.245:30490.
+- SD vulnerability: during discovery phase, attacker can spoof server OfferService messages → MitM all client-server communication.
+
+**DoIP (Diagnostics over Internet Protocol, ISO 13400):**
+- UDP/TCP port 13400 for diagnostic communication over Ethernet.
+- Optional TLS on port 3496, but no authentication in base spec.
+- Vehicle identification request/response in plaintext.
+- Enables remote diagnostics -- same UDS services as CAN but over IP.
+
+**AVB/TSN (Audio Video Bridging / Time-Sensitive Networking):**
+- IEEE 802.1Q VLAN tagging with Priority Code Point (PCP) for QoS.
+- PCP override vulnerability: attacker manipulating priority field can preempt ADAS-critical traffic.
+- AVTP (Audio Video Transport Protocol) streams for cameras, radar data.
+
+### 12.2 Published Automotive Ethernet Attacks
+
+**Keen Security Lab Tesla Gateway Chain (2016-2017):**
+
+The most significant Automotive Ethernet attack chain:
+1. CID (Center Information Display) WebKit browser exploit → Linux root.
+2. Pivoted from CID to gateway ECU over **internal Ethernet** connection.
+3. Gateway had no firmware signature verification → reflashed with modified firmware.
+4. Gateway forwarded arbitrary CAN messages from Ethernet domain to CAN buses.
+
+CVEs: CVE-2016-9337 (CISA advisory), CVE-2017-9983, CVE-2017-6261. Tesla patched via OTA, added code signing.
+
+**SOME/IP Attacks:**
+- **Ori greybox fuzzer (APSEC 2020):** First published SOME/IP-specific fuzzer. Discovered implementation bugs in SOME/IP stacks.
+- **Autocrypt DEF CON Car Hacking Village:** Demonstrated SOME/IP service impersonation and MitM with practical vehicle impact (falsified driver information, DoS).
+- **PlaxidityX:** Demonstrated SOME/IP MitM via SD spoofing with real vehicle impact.
+- **ASTESJ 2026 study:** Tested 36 attack patterns against SOME/IP SD spoofing.
+
+**DoIP Analysis:**
+- **Wachter & Kleber (arXiv 2211.12177):** Formal verification of DoIP using Tamarin prover. Found authentication gaps in the base protocol.
+- DoIP gateways exposed to workshop WiFi networks have been demonstrated as entry points.
+
+**VLAN and Switch Attacks:**
+- **CAM table overflow:** Flooding switch with MAC addresses → switch falls back to hub mode, all traffic visible to attacker.
+- **Double-tagging (VLAN hopping):** Crafted frames with two VLAN tags to reach nominally isolated segments.
+- **Alkhatib et al. (arXiv 2102.03546):** CNN-based IDS for detecting anomalous AVTP streams.
+
+### 12.3 SecOC over Automotive Ethernet
+
+Same AUTOSAR SecOC CMAC mechanism as CAN, but Ethernet's larger frame budget allows:
+- Stronger MACs (full 128-bit vs truncated 24-64 bit on CAN).
+- Proper freshness counters without payload size pressure.
+- TLS/DTLS possible for point-to-point links.
+- IPsec for inter-zone encryption (emerging in zonal architectures).
+
+### 12.4 Automotive Ethernet Testing Methodology
+
+**Hardware:**
+- Intrepid RAD-Galaxy: Automotive Ethernet tap/inject, 100BASE-T1/1000BASE-T1.
+- Vector VN5610/VN5640: Professional automotive Ethernet interfaces.
+- Technica TERA: Automotive Ethernet traffic capture and analysis.
+- Standard Ethernet switch + media converter for 100BASE-T1 ↔ 100BASE-TX conversion.
+
+**Software:**
+- Wireshark with SOME/IP/DoIP dissectors (built-in since Wireshark 3.x).
+- vsomeip (COVESA): Open-source SOME/IP implementation for testing.
+- someipy: Python SOME/IP library for scripted testing.
+- python-doip: Python DoIP client library.
+- Scapy: SOME/IP and DoIP layers available.
+- nmap / testssl.sh: Port scanning and TLS assessment of Ethernet ECUs.
+
+**Testing workflow:**
+1. **Tap Ethernet backbone:** Use automotive Ethernet tap or splice into 100BASE-T1 pairs.
+2. **Passive capture:** Record all traffic, identify SOME/IP services via SD multicast.
+3. **Service enumeration:** Map all offered services, their methods, events, and field values.
+4. **SD spoofing:** Attempt to impersonate services by sending crafted OfferService messages.
+5. **DoIP probing:** Connect to port 13400, enumerate vehicle identification, attempt diagnostic sessions.
+6. **VLAN assessment:** Test isolation between segments, attempt double-tag, MAC flood.
+7. **Fuzzing:** Target SOME/IP method handlers with malformed payloads (Ori fuzzer or custom Scapy scripts).
+
+### 12.5 Automotive Ethernet Threat Model
+
+| Attack | Prerequisite | Impact | Repeatability |
+|--------|-------------|--------|---------------|
+| SOME/IP SD spoofing | Ethernet backbone access | MitM all service communication | Any SOME/IP network without auth |
+| DoIP diagnostic abuse | Ethernet access + port 13400 | Full UDS diagnostic access over IP | Vehicle-specific |
+| Gateway reflash via Ethernet | Ethernet access + unsigned firmware | CAN bus injection from Ethernet | Fleet-wide until code signing patched |
+| VLAN hopping | Ethernet access | Cross-segment access | Configuration-dependent |
+| CAM table overflow | Ethernet switch access | Full traffic visibility | Any unprotected switch |
+| PCP priority override | Ethernet access | ADAS traffic preemption/DoS | Any AVB/TSN without authentication |
+| AVTP stream injection | Ethernet access | Falsified camera/sensor data | Requires AVTP knowledge |
+
+---
+
+## 13. Zonal ECU Architecture Security
+
+### 13.1 Architecture Evolution
+
+**Domain architecture (legacy):** Separate ECUs per function domain (powertrain, body, ADAS, IVI) interconnected by CAN/LIN within domains, central gateway between them. Security boundaries aligned with domain controllers; compromise partially contained by gateway and protocol differences.
+
+**Zonal architecture (emerging):** Zone ECUs handle I/O for physical vehicle regions (front-left, rear, etc.). High-Performance Central Compute (HPC) runs consolidated software. Ethernet backbone connects zones and HPC.
+
+**Production implementations:**
+- **Tesla Model 3 (2017):** First production vehicle with zone controllers and central computer, cut ECU count by more than half.
+- **BMW Neue Klasse:** Four "superbrains" with four-zone wiring harness, 30% lighter harness (600m less cable).
+- **VW SSP platform:** Full zonal architecture targeted for 2026+.
+- **Mercedes MB.OS:** Centralized software stack with zonal hardware.
+
+**Security trade-offs:** Centralization concentrates risk (HPC compromise affects all functions) but enables uniform security policy enforcement, centralized IDS, and simplified OTA delivery.
+
+### 13.2 Zonal-Specific Attack Surfaces
+
+**Central compute as single point of failure:** Unlike domain architecture where compromise of one domain is partially contained, HPC compromise affects every vehicle function simultaneously.
+
+**Ethernet backbone as high-value target:** All inter-zone traffic traverses the Ethernet backbone. Combined with SOME/IP's lack of authentication, this creates fleet-wide risk.
+
+**Zone ECU as lateral movement pivot:** Compromised sensor/actuator in one zone reaches other zones via Ethernet backbone. Flat network topology (vs domain gateways) makes lateral movement easier without micro-segmentation.
+
+**OTA supply chain:** Multi-party delivery chains (OEM, Tier-1, cloud provider) increase attack surface. Compromised signing servers, insecure build environments, rollback attacks via inadequate version enforcement.
+
+**Hypervisor escape:** IVI (Android/Linux) and ADAS/safety (QNX/AUTOSAR Classic) consolidated on single SoC under hypervisor. Escape from IVI guest to safety-critical partition is an open research area -- theorized in multiple surveys but no public PoC exists.
+
+### 13.3 AUTOSAR Adaptive Platform Security
+
+**Key security modules:**
+- **Identity and Access Management (ara::iam):** Policy decision/enforcement point controlling which Adaptive Applications access which services. Assumes applications authenticated at startup and runtime enforces isolation -- this assumption is a potential weak point.
+- **Intrusion Detection System Manager (IdsM):** Event-based detection, specified in AUTOSAR R22-11. Components emit only configured event types, enforced by IAM.
+- **Crypto Stack:** Abstracts HSM access for key management, symmetric/asymmetric crypto, certificate handling.
+- **Secure Communication:** TLS for external, IPsec or SecOC for intra-vehicle.
+
+**Known weakness (Vector/ITK 2021):** The weakest Adaptive Application determines overall system security because compromised apps can influence others via AUTOSAR service interfaces.
+
+**arXiv 2510.07941 (2025):** Mapped 1,663 real-world automotive SoC vulnerabilities (2018-2024) onto AUTOSAR-aligned architectures.
+
+**What to test:** IAM policy completeness, IdsM event coverage, crypto stack HSM binding (are keys extractable from software?), SecOC freshness value management (replay window size).
+
+### 13.4 Automotive Hypervisor Security
+
+**Platforms in use:**
+| Hypervisor | TCB Size | Certification | Notes |
+|-----------|----------|--------------|-------|
+| QNX Hypervisor | Small microkernel | ASIL D path | Dominant in safety-critical automotive |
+| ACRN | ~30k LOC | IoT/automotive targeted | Intel-backed, pre-launched partitions |
+| Xen (Dom0-less) | Larger TCB | MISRA-C underway | Open-source |
+| seL4 | Smallest | Formally verified (ARM/x86/RISC-V) | Best isolation guarantees in theory |
+
+**Critical vulnerability -- BadAlloc (CVE-2021-22156):** Integer overflow in QNX C runtime calloc(). CVSS 9.0. Affected QNX SDP 6.5.0SP1 and earlier, QNX OS for Safety 1.0.1 and earlier. QNX runs in 195+ million vehicles. CISA issued advisory. Exploitation requires control over calloc() parameters.
+
+**seL4 practical limitations:** Despite formal verification, empirical study (arXiv 2303.11186) found up to 125% slowdown from interference and worst interrupt latency among tested hypervisors (vs Jailhouse, Xen, Bao).
+
+**What to test:** Guest-to-guest memory isolation, shared device (GPU, DMA controller) access controls, interrupt latency under adversarial load, VirtIO descriptor validation, hypervisor management interface authentication.
+
+### 13.5 Zonal Architecture Researchers and Venues
+
+**Key researchers:**
+- **Jing et al. (IEEE S&P 2024):** "Revisiting Automotive Attack Surfaces" -- applied CarVal tool to five real vehicles, identifying attack surfaces previous research missed.
+- **De Vincenzi et al. (ACM Computing Surveys 2024):** Systematic review on automotive Ethernet security attacks and countermeasures.
+- **Nils Weiss & Enrico Pozzobon:** Automotive Scapy extensions, ScapyCon Automotive (2025, 2026), dissecto GmbH.
+- **Autocrypt research team:** DEF CON SOME/IP fuzzing, Ori greybox fuzzer.
+
+**Key venues:** ESCAR (USA/Europe), IEEE S&P, USENIX Security, ACM CCS Automotive Security Workshop, DEF CON Car Hacking Village, Hardwear.io, TROOPERS, SAE WCX, IEEE VTC, ScapyCon Automotive.
+
+### 13.6 OEM Testing Priorities for Zonal Architectures
+
+1. **Ethernet backbone segmentation:** VLAN isolation, switch ACL enforcement, double-tag resistance.
+2. **SOME/IP service discovery:** Unauthenticated service offer injection, MitM between zones.
+3. **Central compute partition isolation:** Hypervisor escape paths, shared-memory side channels, DMA attack surfaces.
+4. **OTA chain of trust:** Signing key protection, rollback resistance, multi-supplier firmware integrity.
+5. **AUTOSAR Adaptive IAM:** Policy completeness, privilege escalation between Adaptive Applications.
+6. **Zone ECU lateral movement:** Sensor compromise to actuator access across zone boundaries.
+7. **HSM integration:** Key extraction resistance, secure boot chain continuity from zone ECU to HPC.
+
+---
+
+## 14. EVSE/Charging Infrastructure Attack Methodology
+
+### 14.1 Overview: The Charging Attack Surface
+
+Electric Vehicle Supply Equipment (EVSE) represents a new automotive attack surface that bridges the vehicle, the electrical grid, and networked infrastructure. Tobias Scharnowski's "Pedal to the Bare Metal" (Black Hat USA 2026, with Martin Covic, Fuzzware.io) demonstrated the first cross-device charging infrastructure worm.
+
+### 14.2 Control Pilot Protocol Security (IEC 61851 / SAE J1772)
+
+**Physical layer:**
+The Control Pilot (CP) line in the charging cable carries signaling between vehicle and EVSE:
+- **State A (standby):** +12V DC, no vehicle connected.
+- **State B (vehicle detected):** +9V/−12V, vehicle connected but not requesting charge.
+- **State C (charging):** +6V/−12V, vehicle requesting charge, EVSE supplying power.
+- **State D (ventilation required):** +3V/−12V.
+- **State E (no power):** 0V, short circuit or EVSE fault.
+- **State F (EVSE error):** −12V.
+
+PWM duty cycle on CP communicates available current capacity (e.g., 50% = 30A).
+
+**Single Wire CAN (SWCAN) over Control Pilot:**
+Tesla uses a proprietary protocol where the CP line carries SWCAN (Single Wire CAN) for communication between vehicle and Wall Connector. This enables:
+- Vehicle identification and authentication.
+- Firmware update delivery from vehicle to charger.
+- Diagnostic communication.
+
+**ISO 15118 / DIN 70121 -- Plug & Charge:**
+For DC fast charging, the CP line also carries PLC (Power Line Communication) using HomePlug Green PHY:
+- **SLAC (Signal Level Attenuation Characterization):** Pairing process between vehicle and EVSE.
+- **SwRI vulnerability (CISA ICSA-25-303-01):** SLAC process vulnerability allowing unauthorized charging session establishment.
+- ISO 15118-2 defines TLS-based Plug & Charge with X.509 certificates, but adoption is gradual.
+
+### 14.3 Tesla Wall Connector Exploitation (Synacktiv, Pwn2Own Automotive 2025)
+
+**Target hardware:** Tesla Universal Wall Connector Gen 3.
+- ARM Cortex-M4 MCU.
+- AzureWave AW-CU300 WiFi module (802.11b/g/n).
+- FreeRTOS operating system.
+- A/B firmware partition scheme for OTA updates.
+
+**Synacktiv attack chain (CVE-2025-8321):**
+
+1. **Diagnostic access:** Connected via SWCAN on the Control Pilot line. Hardware: Raspberry Pi relay for Proximity Pilot (PP) and CP signaling + modified USB-CAN adapter.
+2. **Firmware downgrade:** Tesla had **no anti-rollback protection**. Used UDS flash procedure over SWCAN:
+   ```
+   Open diagnostic session → SecurityAccess → Erase passive slot →
+   RequestDownload → TransferData (old firmware) → Slot switch → Reboot
+   ```
+   CAN ID 0x604, ISO-TP transport for UDS frames.
+3. **Buffer overflow exploitation:** Downgraded to firmware version with known buffer overflow → RCE.
+
+**Synacktiv Part 2 -- Anti-Rollback Bypass:**
+After Synacktiv's disclosure, Tesla added anti-downgrade protection (security ratchet value). Synacktiv bypassed it via **partition table write / slot erase order-of-operations race:** by manipulating the order of slot operations during the flash procedure, they could bypass the ratchet check.
+
+### 14.4 Scharnowski Firmware Rehosting Methodology (Fuzzware-Derived)
+
+**Core approach:** Apply Fuzzware's MMIO-model-based rehosting to the Wall Connector's ARM Cortex-M4 firmware.
+
+**Why rehosting matters for EVSE:**
+- Hardware testing speed: ~1 input per few seconds on real hardware (CAN message → process → observe).
+- Rehosted fuzzing speed: >1,000 inputs/second -- orders of magnitude faster.
+- No risk of damaging physical hardware during testing.
+- Reproducible crashes without physical setup.
+
+**Rehosting procedure (adapted from Fuzzware methodology in Section 4):**
+
+1. **Firmware acquisition:** Dump firmware from Wall Connector flash (SPI flash read or intercepted OTA update).
+2. **Binary analysis:** Load into Ghidra, identify:
+   - Vector table (reset handler, interrupt handlers).
+   - MMIO peripheral regions (UART, SPI, CAN controller, WiFi module interface).
+   - FreeRTOS task structure and scheduler.
+3. **MMIO modeling:** Fuzzware's approach: instead of modeling every peripheral, let the fuzzer generate MMIO access patterns that explore firmware behavior. Key MMIO regions for Wall Connector:
+   - CAN controller registers (SWCAN message reception).
+   - WiFi module SPI interface (AW-CU300 command/response).
+   - Flash controller (firmware update path).
+4. **Fuzzing harness:** Target the UDS message processing path and WiFi command handling.
+5. **Bug discovery:** Scharnowski found:
+   - **Signed integer overflow in signature verification:** Led to large stack out-of-bounds write.
+   - **Secure boot bypass:** Allowed unsigned code to persist across reboots.
+
+### 14.5 The Charging Infrastructure Worm Chain
+
+Scharnowski's key contribution: demonstrating a **cross-device worm** propagating through charging infrastructure without user interaction after initial plug-in.
+
+**Propagation chain:**
+```
+Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
+         │
+         ▼
+  Autel MaxiCharger (Bluetooth) ──► ChargePoint Home Flex (Bluetooth)
+```
+
+**Propagation mechanisms:**
+1. **Tesla Wall Connector → Alpine IVI:** WiFi-based exploitation. Wall Connector's AW-CU300 WiFi module used as pivot to reach nearby WiFi-enabled devices.
+2. **Wall Connector → Autel MaxiCharger:** Bluetooth exploitation. Wall Connector's wireless interfaces reach Bluetooth-enabled chargers.
+3. **Autel → ChargePoint:** Bluetooth-based lateral movement between chargers.
+
+**Key properties:**
+- No user interaction after initial vehicle plug-in.
+- Exploits the physical proximity guaranteed by parking/charging infrastructure.
+- Each compromised device becomes a new propagation point.
+- Affects devices from different manufacturers (multi-vendor worm).
+
+### 14.6 Reproducing the EVSE Research Methodology
+
+**Equipment for EVSE security testing:**
+| Equipment | Purpose | Approx. Cost |
+|-----------|---------|-------------|
+| Raspberry Pi 4/5 | CP/PP signal relay and UDS transport | ~$35-75 |
+| USB-CAN adapter (modified for SWCAN) | SWCAN communication on CP line | ~$50-100 |
+| SOIC-8 clip + CH341A | Firmware extraction from flash | ~$15 |
+| Logic analyzer (Saleae Logic 8) | CP/PP signal analysis, SWCAN decode | ~$480 |
+| Oscilloscope (Rigol DS1054Z) | CP PWM analysis, state machine verification | ~$350 |
+| IEC 61851 test jig | Simulated EVSE/vehicle CP states | Custom build |
+| HomePlug Green PHY evaluation board | ISO 15118 PLC testing | ~$100-200 |
+
+**Step-by-step methodology for OEM teams:**
+
+1. **Hardware identification:** Open EVSE unit, photograph PCB, identify MCU (datasheet), flash chips, wireless modules, CP line interface circuitry.
+2. **Firmware acquisition:** SPI flash dump (SOIC-8 clip), or intercept OTA update over WiFi/SWCAN.
+3. **Protocol analysis:** Capture CP line with oscilloscope and logic analyzer. Identify PWM parameters, state transitions, SWCAN traffic.
+4. **UDS enumeration:** Connect via SWCAN, scan for UDS services (same methodology as CAN bus UDS in Section 8.10). Test SecurityAccess strength.
+5. **Firmware rehosting:** Apply Fuzzware methodology (Section 4.2) to the extracted firmware. Target UDS handlers, WiFi command processing, and flash update code paths.
+6. **Vulnerability validation:** Confirm discovered bugs on actual hardware via SWCAN or WiFi interface.
+7. **Anti-rollback verification:** Attempt firmware downgrade to verify ratchet implementation. Test partition manipulation sequences.
+8. **Wireless assessment:** Test WiFi (if present) and Bluetooth interfaces for vulnerabilities. Cross-reference with Bluetooth section (Section 7) methodologies.
+
+### 14.7 Standards and Regulatory Context
+
+| Standard | Scope |
+|----------|-------|
+| IEC 61851-1 | EV conductive charging -- general requirements |
+| SAE J1772 | AC charging coupler (Type 1), CP/PP signaling |
+| IEC 62196 | AC charging coupler (Type 2, Europe) |
+| ISO 15118-2 | Vehicle-to-grid communication (PLC-based Plug & Charge) |
+| DIN 70121 | DC fast charging communication (predecessor to ISO 15118) |
+| ISO 15118-20 | Updated V2G communication (supports wireless) |
+| IEC 61851-23 | DC EV charging station |
+| SAE J3400 | NACS (North American Charging Standard, Tesla connector) |
+
+---
+
+## 15. Equipment Reference
+
+### 15.1 Logic Analyzers
 
 | Model | Channels | Max Rate | Price |
 |-------|----------|----------|-------|
@@ -1185,7 +1711,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Saleae Logic Pro 16 | 16 digital + 16 analog | 500 MSPS | ~$1,500 |
 | DSLogic Plus | 16 digital | 400 MSPS | ~$150 |
 
-### 11.2 Oscilloscopes
+### 15.2 Oscilloscopes
 
 | Model | Channels | Bandwidth | Price |
 |-------|----------|-----------|-------|
@@ -1193,7 +1719,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | PicoScope 4425A | 4 | 20 MHz (automotive-specific SW) | ~$1,500 |
 | Siglent SDS1204X-E | 4 | 200 MHz | ~$500 |
 
-### 11.3 Programmers
+### 15.3 Programmers
 
 | Model | Interface | Price |
 |-------|-----------|-------|
@@ -1202,7 +1728,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Xeltek SuperPro 6100N | ZIF socket, 20K+ devices | ~$1,000-2,000 |
 | Bus Pirate | SPI/I2C/UART/1-Wire | ~$30 |
 
-### 11.4 Debug Probes
+### 15.4 Debug Probes
 
 | Model | Architectures | Price |
 |-------|---------------|-------|
@@ -1212,7 +1738,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | ST-Link V2/V3 | STM32 only | $3 (clone) / $35 |
 | PEmicro Multilink | ARM Cortex, NXP | $100-300 |
 
-### 11.5 CAN Bus Interfaces
+### 15.5 CAN Bus Interfaces
 
 | Model | Features |
 |-------|----------|
@@ -1222,7 +1748,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Intrepid ValueCAN | Professional, multi-bus, J2534 |
 | Vector VN1610/VN1630 | Industry standard for OEM work, CANoe/CANalyzer |
 
-### 11.6 RF/Wireless
+### 15.6 RF/Wireless
 
 | Tool | Use Case |
 |------|----------|
@@ -1231,7 +1757,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | RTL-SDR | Receive-only SDR (~$25, passive monitoring) |
 | ChipWhisperer Husky | Voltage glitching, side-channel analysis |
 
-### 11.7 Bluetooth/BLE
+### 15.7 Bluetooth/BLE
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -1246,7 +1772,41 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | crackle (software) | BLE legacy pairing key brute-force | Free/OSS |
 | WHAD (software) | Multi-protocol wireless hacking framework | Free/OSS |
 
-### 11.8 Soldering/Rework
+### 15.8 LIN Bus Interfaces
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| PEAK PLIN-USB | Standard LIN analysis and injection | ~$200 |
+| Vector VN series | Professional LIN/CAN combined interfaces | $1,000+ |
+| comma.ai panda | LIN via K-line/LIN transceiver + CAN | ~$100 |
+| Arduino + MCP2003/TJA1020 | DIY LIN injector (github.com/idzeravianka/linbus) | ~$10 |
+| BUSMASTER (software) | Open-source LIN/CAN frame analysis | Free/OSS |
+
+### 15.9 Automotive Ethernet
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| Intrepid RAD-Galaxy | Automotive Ethernet tap/inject (100BASE-T1/1000BASE-T1) | $2,000+ |
+| Vector VN5610/VN5640 | Professional automotive Ethernet interface | $3,000+ |
+| Technica TERA | Automotive Ethernet traffic capture | $2,000+ |
+| 100BASE-T1 media converter | BroadR-Reach ↔ standard Ethernet conversion | ~$200-500 |
+| Wireshark (software) | SOME/IP and DoIP dissectors (built-in 3.x+) | Free/OSS |
+| vsomeip (software) | COVESA open-source SOME/IP implementation | Free/OSS |
+| someipy (software) | Python SOME/IP library for scripted testing | Free/OSS |
+| python-doip (software) | Python DoIP client library | Free/OSS |
+
+### 15.10 EVSE / Charging Infrastructure
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| Raspberry Pi 4/5 | CP/PP signal relay and UDS transport | ~$35-75 |
+| USB-CAN adapter (SWCAN modified) | SWCAN communication on Control Pilot line | ~$50-100 |
+| IEC 61851 test jig | Simulated EVSE/vehicle CP states | Custom build |
+| HomePlug Green PHY eval board | ISO 15118 PLC testing | ~$100-200 |
+| Oscilloscope (any from 15.2) | CP PWM analysis, state machine verification | See 15.2 |
+| Logic analyzer (any from 15.1) | CP/PP signal analysis, SWCAN decode | See 15.1 |
+
+### 15.11 Soldering/Rework
 
 | Equipment | Models |
 |-----------|--------|
@@ -1257,18 +1817,26 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 
 ---
 
-## 12. Threat Modeling Integration
+## 16. Threat Modeling Integration
 
-### 12.1 Attack Surface Map (by Domain)
+### 16.1 Attack Surface Map (by Domain)
 
 ```
 VEHICLE ATTACK SURFACES
 |
 +-- Physical Bus
 |   +-- CAN injection (Melching: VW Golf, Toyota SecOC)
+|   +-- CAN remote via cellular (Miller/Valasek: Jeep Cherokee 1.4M recall)
+|   +-- CAN remote via WiFi/browser (Keen: Tesla Model S/X gateway reflash)
 |   +-- FlexRay MITM (Melching: Audi Q8 FPGA)
 |   +-- CAN diagnostic abuse (UDS/KWP2000/CCP)
-|   +-- LIN bus injection
+|   +-- UDS SecurityAccess brute-force (seed XOR constant, 2-byte brute)
+|   +-- UDS reflashing (0x34/0x36/0x37 unsigned firmware upload)
+|   +-- CAN FD DoS flooding (higher throughput amplifies impact)
+|   +-- LIN bus master impersonation (Takahashi: rogue master)
+|   +-- LIN go-to-sleep DoS (NAD 0x00 broadcast)
+|   +-- LIN response collision (sensor data corruption)
+|   +-- LIN diagnostic reprogramming (UDS over 0x3C/0x3D)
 |
 +-- Hardware / ECU
 |   +-- Debug interface (JTAG/SWD/DAP) if accessible
@@ -1302,6 +1870,24 @@ VEHICLE ATTACK SURFACES
 |   +-- BLE connection hijacking (Cauquil: btlejack, micro:bit based)
 |   +-- Automotive-wide scanning (BlueToolkit: 64 vulns across 22 car models)
 |
++-- Automotive Ethernet
+|   +-- SOME/IP SD spoofing (MitM all service communication)
+|   +-- SOME/IP method handler fuzzing (Ori greybox fuzzer)
+|   +-- DoIP diagnostic abuse (port 13400, full UDS over IP)
+|   +-- Gateway reflash via Ethernet (Keen: Tesla unsigned gateway)
+|   +-- VLAN hopping (double-tagging to reach protected segments)
+|   +-- CAM table overflow (switch → hub mode, full traffic visibility)
+|   +-- PCP priority override (AVB/TSN ADAS traffic preemption)
+|   +-- AVTP stream injection (falsified camera/sensor data)
+|
++-- Zonal Architecture
+|   +-- Central compute HPC compromise (single point of failure)
+|   +-- Zone ECU lateral movement (sensor → actuator across zones)
+|   +-- Hypervisor escape IVI→ADAS (theorized, no public PoC)
+|   +-- AUTOSAR Adaptive IAM bypass (weakest app determines security)
+|   +-- OTA supply chain (signing server compromise, rollback)
+|   +-- BadAlloc CVE-2021-22156 (QNX calloc integer overflow, 195M vehicles)
+|
 +-- Telematics / Connected Services
 |   +-- API authentication bypass (Curry: VIN-only, CRLF injection)
 |   +-- Dealer portal privilege escalation (Curry: Kia dealer token)
@@ -1309,36 +1895,54 @@ VEHICLE ATTACK SURFACES
 |   +-- SSO/OAuth misconfiguration (Curry: BMW TOTP, Mercedes LDAP)
 |   +-- Client-side 2FA bypass (Curry: Subaru)
 |
-+-- Charging Infrastructure
++-- Charging Infrastructure (EVSE)
     +-- EVSE controller exploitation (Scharnowski: Tesla Wall Connector)
-    +-- Control Pilot / SWCAN attack vector
-    +-- Cross-device worm propagation via charging network
+    +-- Control Pilot SWCAN diagnostic access (CAN ID 0x604)
+    +-- Firmware downgrade via absent anti-rollback (Synacktiv CVE-2025-8321)
+    +-- Anti-rollback bypass via partition table race (Synacktiv Part 2)
+    +-- Signature verification integer overflow → stack OOB write (Scharnowski)
+    +-- Secure boot bypass → unsigned code persistence (Scharnowski)
+    +-- Cross-device worm: Wall Connector WiFi → IVI → Autel BT → ChargePoint BT
+    +-- ISO 15118 SLAC vulnerability (SwRI, CISA ICSA-25-303-01)
+    +-- HomePlug Green PHY PLC interception on CP line
 ```
 
-### 12.2 Testing Procedure Template
+### 16.2 Testing Procedure Template
 
 For each attack surface, the testing procedure follows:
 
 **1. Reconnaissance:**
 - Hardware: PCB photography, component identification, datasheet collection.
-- Network: CAN traffic capture, bus topology mapping, gateway identification.
+- CAN/FlexRay: CAN traffic capture, bus topology mapping, gateway identification.
+- LIN: Bus enumeration via diagnostic master requests (0x3C), NAD scanning.
+- Automotive Ethernet: Passive capture, SOME/IP SD multicast monitoring, DoIP port scan.
+- Zonal: Zone ECU identification, HPC partition mapping, AUTOSAR Adaptive service enumeration.
 - Wireless: RF spectrum analysis, protocol identification.
 - Bluetooth: BT/BLE scan, chipset fingerprinting (Blue2thprinting), profile/GATT enumeration.
 - Web/API: subdomain enumeration, mobile app JS extraction, API route discovery.
+- EVSE: CP line signal analysis, SWCAN traffic capture, hardware identification.
 
 **2. Access:**
 - Hardware: UART shell, JTAG/SWD connection, SPI flash read.
-- Network: UDS session establishment, security access attempts.
+- CAN/FlexRay: UDS session establishment, security access attempts.
+- LIN: Master impersonation, diagnostic frame injection (0x3C/0x3D).
+- Automotive Ethernet: SOME/IP SD spoofing, DoIP diagnostic session, VLAN assessment.
+- Zonal: IAM policy testing, hypervisor management interface probing, OTA chain verification.
 - Wireless: signal capture, key recovery.
 - Bluetooth: KNOB/BIAS/BLUFFS protocol tests, BLE pairing capture, LMP fuzzing.
 - Web/API: authentication testing, registration flow abuse.
+- EVSE: SWCAN UDS access, SecurityAccess testing, firmware version enumeration.
 
 **3. Exploitation:**
 - Hardware: firmware extraction, bootloader analysis, fault injection.
-- Network: message injection, firmware upload, key extraction.
+- CAN/FlexRay: message injection, firmware upload, key extraction.
+- LIN: response spoofing, go-to-sleep DoS, UDS reflashing over LIN.
+- Automotive Ethernet: Gateway reflash, SOME/IP MitM, CAM table overflow, PCP override.
+- Zonal: Lateral movement across zones, privilege escalation between Adaptive Applications.
 - Wireless: replay, relay, brute-force.
 - Bluetooth: BLE relay (PaaK), firmware RCE, BT impersonation, connection hijacking.
 - Web/API: IDOR, privilege escalation, command execution.
+- EVSE: firmware downgrade, signature bypass, cross-device worm propagation.
 
 **4. Validation:**
 - Reproduce on researcher-owned/consented hardware.
@@ -1346,11 +1950,11 @@ For each attack surface, the testing procedure follows:
 - Assess blast radius (single vehicle vs fleet-wide).
 - Test vendor mitigations.
 
-### 12.3 Key Research Sources
+### 16.3 Key Research Sources
 
 | Researcher | Domain | Key Repos / Resources |
 |-----------|--------|----------------------|
-| Tobias Scharnowski | Firmware rehosting/fuzzing | `fuzzware-fuzzer/fuzzware`, `fuzzware-fuzzer/hoedur-experiments` |
+| Tobias Scharnowski | Firmware rehosting/fuzzing, EVSE worm | `fuzzware-fuzzer/fuzzware`, `fuzzware-fuzzer/hoedur-experiments`, BH USA 2026 "Pedal to the Bare Metal" |
 | Dennis Giese | Secure boot bypass | `github.com/dgiese/dustcloud`, dontvacuum.me |
 | Christian Herrmann | RFID/NFC | `RfidResearchGroup/proxmark3`, `iceman1001/mf_nonce_brute` |
 | Daniele Antonioli | BT protocol attacks | KNOB/BIAS/BLUFFS papers, BlueToolkit |
@@ -1361,24 +1965,47 @@ For each attack surface, the testing procedure follows:
 | Armis Research | Cross-platform BT RCE | BlueBorne (2017) |
 | Mike Ryan | BLE crypto/sniffing | crackle, Ubertooth |
 | Damien Cauquil | BLE hijacking | btlejack, WHAD framework |
-| Willem Melching | CAN/automotive | `I-CAN-hack/secoc`, `I-CAN-hack/pq-flasher`, `I-CAN-hack/flexray-interceptor`, `I-CAN-hack/rh850-glitch` |
+| Charlie Miller & Chris Valasek | Remote CAN exploitation | IOActive white paper (2013), BH USA 2015/2016 Jeep Cherokee |
+| Karl Koscher & Stephen Checkoway | Foundational automotive security | IEEE S&P 2010 CARSHARK, USENIX Security 2011 remote vectors |
+| Keen Security Lab (Tencent) | Remote Tesla exploitation | BH USA 2017/2018, CISA ICSA-16-341-01 |
+| Willem Melching | CAN/FlexRay/SecOC | `I-CAN-hack/secoc`, `pq-flasher`, `flexray-interceptor`, `rh850-glitch` |
+| Nils Weiss & Enrico Pozzobon | Automotive Scapy/Ethernet | ScapyCon Automotive, dissecto GmbH, TROOPERS |
+| Takahashi, Matsumoto, Goto | LIN bus attacks | IPSJ 2017, response/header collision, master impersonation |
+| De Vincenzi et al. | Automotive Ethernet security | ACM Computing Surveys 2024, systematic review |
+| Jing et al. | Automotive attack surfaces | IEEE S&P 2024, CarVal tool |
+| Synacktiv | EVSE exploitation | Pwn2Own Automotive 2025, CVE-2025-8321, anti-rollback bypass |
+| Autocrypt | SOME/IP fuzzing | DEF CON Car Hacking Village, Ori greybox fuzzer |
 | Sam Curry | Web/API automotive | samcurry.net |
 | Danilo Erazo | RF/head units | `revers3everything/AutoRFKiller`, `revers3everything/hack-iRTOS` |
 
-### 12.4 Standards and Regulations
+### 16.4 Standards and Regulations
 
 | Standard | Scope |
 |----------|-------|
 | ISO 11898 | CAN bus physical and data link layer |
+| ISO 11898-1:2015 | CAN FD (Flexible Data-rate, 64-byte payload, 8 Mbit/s) |
 | ISO 14229 | UDS (Unified Diagnostic Services) |
+| ISO 14229:2020 | UDS with Service 0x29 PKI authentication |
 | ISO 14230 | KWP2000 (predecessor to UDS) |
+| LIN 2.2A / ISO 17987 | LIN bus specification (19.2 kbaud, single-wire) |
+| IEEE 100BASE-T1 | Automotive Ethernet physical layer (BroadR-Reach) |
+| IEEE 1000BASE-T1 | Gigabit automotive Ethernet |
+| SOME/IP | Scalable service-Oriented MiddlewarE over IP |
+| ISO 13400 (DoIP) | Diagnostics over Internet Protocol (port 13400) |
+| IEEE 802.1Q | VLAN tagging, AVB/TSN (PCP priority, time-sensitive networking) |
 | IEEE 1149.1 | JTAG boundary scan |
-| AUTOSAR SecOC | Secure Onboard Communication |
+| AUTOSAR SecOC | Secure Onboard Communication (CAN/CAN FD/Ethernet CMAC) |
+| AUTOSAR Adaptive | Service-oriented platform (ara::iam, IdsM, Crypto Stack) |
 | HIS SHE | Secure Hardware Extension |
 | EVITA | Automotive HSM security tiers |
 | SAE J3101 | HSM requirements (physical attack resistance) |
 | ISO 26262 | Functional safety |
 | ISO/SAE 21434 | Automotive cybersecurity engineering |
+| IEC 61851-1 | EV conductive charging, CP/PP signaling |
+| SAE J1772 | AC charging coupler (Type 1), Control Pilot states |
+| ISO 15118-2 | Vehicle-to-grid PLC communication (Plug & Charge, TLS) |
+| DIN 70121 | DC fast charging communication |
+| SAE J3400 | NACS (North American Charging Standard, Tesla connector) |
 | Bluetooth Core Spec 5.4 | BR/EDR and BLE protocol (KNOB/BIAS/BLUFFS errata apply) |
 | Bluetooth Core Spec 6.0 | Channel sounding for secure ranging (BLE relay defense) |
 | UNECE R155/R156 | Vehicle cybersecurity and software update regulations |
