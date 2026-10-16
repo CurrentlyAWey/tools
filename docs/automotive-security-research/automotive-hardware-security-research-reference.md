@@ -12,11 +12,12 @@ A practitioner's reference for hardware security researchers working in automoti
 4. [Firmware Rehosting and Fuzzing (Tobias Scharnowski)](#4-firmware-rehosting-and-fuzzing-tobias-scharnowski)
 5. [Secure Boot Bypasses and Hardware Defeats (Dennis Giese)](#5-secure-boot-bypasses-and-hardware-defeats-dennis-giese)
 6. [RFID/NFC Wireless Security (Christian Herrmann)](#6-rfidnfc-wireless-security-christian-herrmann)
-7. [CAN Bus and Automotive Protocol Research (Willem Melching)](#7-can-bus-and-automotive-protocol-research-willem-melching)
-8. [Automotive Web/API Attack Surface (Sam Curry)](#8-automotive-webapi-attack-surface-sam-curry)
-9. [Automotive RF and Head Unit Research (Danilo Erazo)](#9-automotive-rf-and-head-unit-research-danilo-erazo)
-10. [Equipment Reference](#10-equipment-reference)
-11. [Threat Modeling Integration](#11-threat-modeling-integration)
+7. [Bluetooth Security Research](#7-bluetooth-security-research)
+8. [CAN Bus and Automotive Protocol Research (Willem Melching)](#8-can-bus-and-automotive-protocol-research-willem-melching)
+9. [Automotive Web/API Attack Surface (Sam Curry)](#9-automotive-webapi-attack-surface-sam-curry)
+10. [Automotive RF and Head Unit Research (Danilo Erazo)](#10-automotive-rf-and-head-unit-research-danilo-erazo)
+11. [Equipment Reference](#11-equipment-reference)
+12. [Threat Modeling Integration](#12-threat-modeling-integration)
 
 ---
 
@@ -540,11 +541,372 @@ Herrmann ("Iceman") is co-founder of the RFID Research Group and primary maintai
 
 ---
 
-## 7. CAN Bus and Automotive Protocol Research (Willem Melching)
+## 7. Bluetooth Security Research
+
+Bluetooth is the most pervasive short-range wireless interface in modern vehicles, used for handsfree calling, audio streaming, phone-as-a-key, diagnostics over BLE, TPMS, and OBD-II dongles. Unlike CAN or Ethernet, the BT attack surface is reachable from outside the vehicle without physical access.
+
+### 7.1 Protocol-Level Attacks (Daniele Antonioli)
+
+Antonioli (EURECOM, now Politecnico di Torino) has published the definitive series of protocol-level Bluetooth vulnerabilities, each exploiting flaws in the Bluetooth specification itself rather than a specific vendor implementation.
+
+#### KNOB Attack — Key Negotiation of Bluetooth (CVE-2019-9506)
+
+**Publication:** USENIX Security 2019
+
+**Core flaw:** BR/EDR key negotiation uses LMP_accepted to agree on encryption key entropy. An active MitM during negotiation can force both endpoints to accept a 1-byte (8-bit) entropy key by manipulating LMP_encryption_key_size_req packets. The spec allowed entropy as low as 1 byte with no authenticated integrity check on the negotiation.
+
+**Attack chain:**
+1. Jam the existing connection during LMP negotiation (requires overlapping on the same frequency hop sequence).
+2. Relay LMP packets between target and victim while rewriting LMP_encryption_key_size_req to request entropy = 1.
+3. Both sides accept (the spec mandated no minimum above 1).
+4. Brute-force the resulting 1-byte key (256 possibilities) in real time.
+5. Decrypt and inject traffic on the established link.
+
+**Scope:** Every Bluetooth BR/EDR device running BT 1.0 through 5.1 was vulnerable. The Bluetooth SIG issued an erratum mandating minimum 7-byte entropy.
+
+**Automotive relevance:** Directly affects handsfree calling, A2DP streaming, and any BR/EDR profile used by IVI systems.
+
+#### BIAS Attack — Bluetooth Impersonation AttackS (CVE-2020-10135)
+
+**Publication:** IEEE S&P 2020
+
+**Core flaw:** After two devices have previously paired (share a long-term link key), the authentication procedure during reconnection can be bypassed. The attacker impersonates one device to the other without possessing the link key.
+
+**Attack chain:**
+1. Capture the BD_ADDR of both paired devices (passive sniffing or from prior KNOB capture).
+2. Spoof the BD_ADDR of device A.
+3. Initiate connection to device B, requesting role switch to become the verifier (not the claimant) in the legacy authentication procedure.
+4. Exploit: the spec did not mandate mutual authentication. If the responder accepts a role switch, the attacker never proves possession of the link key.
+5. Alternatively, downgrade Secure Connections to legacy authentication where the role-switch bypass works.
+6. Result: full impersonation of a paired device.
+
+**Combined with KNOB:** Antonioli demonstrated KNOB + BIAS chained: impersonate a device (BIAS), then force weak encryption (KNOB), then decrypt all traffic.
+
+#### BLUFFS Attack (CVE-2023-24023)
+
+**Publication:** ACM CCS 2023
+
+**Core flaw:** Session key derivation in BT 4.2–5.4 reuses nonces and allows an attacker to force a short, static session key across sessions.
+
+**Attack chain:**
+1. Active MitM during the session key derivation phase of Secure Connections.
+2. Manipulate the AU_RAND nonces exchanged during LMP authentication to be attacker-controlled.
+3. Force both sides to derive a predictable, low-entropy session key.
+4. The same session key can be forced across reconnections, enabling persistent decryption.
+5. Affects both BR/EDR and BLE Secure Connections modes.
+
+**Impact:** 6 distinct attack variants. Affects all devices supporting BT 4.2 through 5.4. Bluetooth SIG issued revised key derivation guidance.
+
+#### Automotive Vehicle Testing (WOOT 2022)
+
+**Publication:** Antonioli & Payer, "Attacks on Wireless Coexistence," USENIX WOOT 2022 — first systematic study of protocol-level BT threats against production vehicles.
+
+**Test targets:** 5 IVI head units (Kia, Toyota) + 3 complete vehicles (Suzuki, Skoda).
+
+**Result: ALL tested units were vulnerable to KNOB + BIAS.** No vendor had implemented the Bluetooth SIG's entropy floor erratum. The paired phone could be impersonated to the IVI, and traffic decrypted.
+
+#### BlueToolkit (DEF CON 32 / WOOT 2025)
+
+Antonioli's automated BT vulnerability scanner, designed for reproducing known attacks against production devices.
+
+**Findings:** 64 new vulnerabilities across 22 modern car models from 14 manufacturers including Audi, BMW, Honda, Hyundai, Mercedes-Benz, Tesla, Toyota, and Volkswagen.
+
+**Tool architecture:** Python framework that orchestrates known BT attack chains (KNOB, BIAS, BLUFFS, BrakTooth, etc.) against a target device. Requires an Ubertooth One or compatible SDR for active injection attacks.
+
+### 7.2 Baseband Firmware Fuzzing (ASSET Research Group, SUTD)
+
+The ASSET Research Group at Singapore University of Technology and Design (led by Sudipta Chattopadhyay, with Matheus Garbelini as primary researcher) produced the two largest-scale Bluetooth vulnerability disclosures to date.
+
+#### BrakTooth — Bluetooth Classic LMP/Baseband Fuzzing
+
+**Publication:** 2021 disclosure, 16–18 vulnerabilities across 13 Bluetooth chipsets from 11 vendors.
+
+**Fuzzing methodology:**
+1. **Hardware platform:** ESP-WROVER-KIT (ESP32-based) as the fuzzing transmitter. The ESP32's Bluetooth controller firmware was patched to send malformed LMP packets that the standard stack would never generate.
+2. **Target LMP state machine:** The fuzzer targeted specific LMP procedures — connection setup, feature exchange, SCO link setup, encryption negotiation, role switch.
+3. **Mutation strategy:** Systematically malformed LMP PDU fields — invalid lengths, truncated packets, out-of-sequence PDUs, unexpected LMP opcodes during specific states.
+4. **Monitoring:** Target device response monitored via HCI logs and crash detection (device disappearing from scan, watchdog resets).
+
+**Key CVEs with automotive chip overlap:**
+| CVE | Chip | Vendor | Impact | Automotive Relevance |
+|-----|------|--------|--------|---------------------|
+| CVE-2021-28139 | ESP32 | Espressif | RCE via malformed LMP | Aftermarket OBD-II dongles, TPMS sensors |
+| CVE-2021-30348 | Snapdragon (WCN3990/WCN6856) | Qualcomm | Crash/DoS | Android Auto head units, telematics |
+| CVE-2021-34145–34148 | CYW20735B1 | Infineon/Cypress | Multiple DoS | IVI systems (Cypress chips in many IVIs) |
+| CVE-2021-34149 | CC2564C | Texas Instruments | Crash via truncated SCO | OBD-II adapters, older IVI modules |
+
+**Reproduction setup (Windows):**
+1. ESP-WROVER-KIT dev board (~$20).
+2. Flash custom firmware from the BrakTooth repository.
+3. Python control script sends fuzzing commands over UART to the ESP32.
+4. Target BT device within radio range.
+5. Monitor for crash/reset of target.
+
+#### SweynTooth — BLE Stack Fuzzing
+
+**Publication:** USENIX ATC 2020. 12 BLE vulnerabilities across 7 SoC vendors.
+
+**Affected vendors:** Texas Instruments (CC2640R2), NXP (KW41Z), Cypress (PSoC6 BLE), Dialog Semiconductor (DA14680), Microchip (ATSAMB11), STMicroelectronics (BlueNRG-2), Telink (TLSR8258).
+
+**Fuzzing approach:**
+1. Same ESP32-based platform as BrakTooth but targeting BLE Link Layer (LL) PDUs rather than BR/EDR LMP.
+2. Malformed LL_LENGTH_REQ, LL_FEATURE_REQ during connection setup.
+3. Oversized L2CAP fragments, truncated ATT PDUs.
+4. Targeted the pairing process: malformed SMP packets during Just Works/Numeric Comparison.
+
+**Key vulnerability classes:**
+- **Truncated L2CAP:** Crash by sending L2CAP PDU with length field larger than actual payload (heap over-read on target).
+- **Zero-LTK install:** Force pairing to complete with an all-zero Long Term Key, then decrypt all subsequent BLE traffic.
+- **Sequential ATT deadlock:** Specific sequence of ATT requests causes BLE stack to enter unrecoverable state.
+
+**Automotive relevance:** BLE is used for phone-as-a-key (PaaK) systems, TPMS sensors, OBD-II BLE adapters, and some IVI connectivity. SoCs from TI and NXP are common in automotive BLE applications.
+
+### 7.3 BLE Link-Layer Relay Attacks (Sultan Qasim Khan, NCC Group)
+
+**Publication:** Hardwear.io NL 2022. Demonstrated a practical BLE relay attack against Tesla Model 3/Y phone-as-a-key.
+
+**Core insight:** BLE relay attacks are well-known at the GATT (application) layer, where apps can detect added latency. Khan's attack operates at the link layer, relaying encrypted LL PDUs without decryption. Because the relay is below the encryption boundary, it is invisible to the application and adds only ~8ms of latency — well within BLE timing tolerances.
+
+**Attack chain:**
+1. **Relay device A** (near the target vehicle) runs a BLE peripheral that mimics the vehicle's advertising behavior.
+2. **Relay device B** (near the owner's phone) initiates a BLE connection to the phone using the vehicle's identity.
+3. LL PDUs are tunneled between the two relays over a secondary channel (WiFi, LTE, second BLE link).
+4. The phone's BLE stack believes it is communicating with the vehicle. The vehicle's BLE stack believes it is communicating with the phone.
+5. Encrypted link-layer PDUs pass through unchanged — no key material needed.
+6. Vehicle unlocks and allows drive-away.
+
+**Hardware:** Two Linux laptops with BLE adapters, or two Raspberry Pi 4 units. No specialized RF hardware required.
+
+**Latency budget:** BLE connection intervals are typically 15–30ms. The relay adds ~8ms. Total round-trip stays within the spec-allowed supervision timeout.
+
+**Defenses:** UWB ranging (requires hardware addition), BLE channel-sounding (BT 6.0 feature), user-initiated confirmation step. Simple RSSI thresholds are insufficient due to environmental variation.
+
+**No CVE assigned.** Tesla's position: phone-as-a-key is a convenience feature; PIN-to-drive is the recommended mitigation.
+
+### 7.4 BLE Firmware Exploitation (Xeno & Veronica Kovah, Dark Mentor LLC)
+
+The Kovahs bring firmware exploitation techniques from their earlier UEFI/SecureBoot research (MITRE, LegbaCore — Thunderstrike 2, Apple T2/M1 exploits) into the BLE domain.
+
+#### Veronica Kovah — BLE Chip RCE (Black Hat USA 2020)
+
+**Target chips and CVEs:**
+| CVE | Chip | Vendor | Vulnerability |
+|-----|------|--------|--------------|
+| CVE-2020-15531 | EFR32 (Blue Gecko) | Silicon Labs | RCE via malformed BLE advertising packets. Heap overflow in advertising data parsing allows code execution on the BLE controller. |
+| CVE-2019-15948 | CC256x / CC2564C | Texas Instruments | RCE in BLE stack. Memory corruption triggered by specific BLE packet sequences during connection establishment. |
+
+**Methodology:**
+1. Firmware extraction from target BLE chips (JTAG/SWD for Silicon Labs EFR32, flash dumping for TI CC256x).
+2. Static analysis in Ghidra — map BLE HCI command handlers and LL packet parsers.
+3. Identify input-dependent memory operations (memcpy with length from packet field, no bounds check).
+4. Craft OTA BLE packets that trigger the overflow.
+5. Achieve code execution on the BLE controller — separate from the main application processor.
+
+**Automotive context:** Silicon Labs EFR32 and TI CC256x are used in automotive BLE applications (key fobs, TPMS, tire pressure monitoring dongles). RCE on the BLE controller chip can be a pivot point: if the BLE chip shares a bus (UART, SPI) with the main MCU, controller compromise can lead to host compromise.
+
+#### Xeno Kovah — Blue2thprinting
+
+**Tool:** Blue2thprinting — Bluetooth reconnaissance and fingerprinting framework.
+
+**Purpose:** Passive and active enumeration of Bluetooth devices in a target environment. Captures BD_ADDR, device class, supported profiles, LMP version/subversion, manufacturer, and firmware version from BLE advertising data and SDP queries.
+
+**Automotive application:** Drive-by enumeration of a vehicle's BT stack to identify the exact chipset and firmware version before selecting an appropriate attack chain (BrakTooth variant, KNOB/BIAS, specific firmware CVE).
+
+**Xeno's Realtek RE work:** Reverse engineering of Realtek RTL8761B BT controller firmware — common in USB BT adapters and some automotive aftermarket units. Documented firmware structure, HCI vendor command interface, and patch RAM mechanism.
+
+### 7.5 Broadcom/Cypress Firmware Analysis (Jiska Classen, SEEMOO/TU Darmstadt)
+
+Classen's research group produced the primary tooling for Broadcom/Cypress Bluetooth firmware modification and fuzzing.
+
+#### InternalBlue — Bluetooth Firmware Patching Framework
+
+**Publication:** MobiSys 2019
+
+**Architecture:**
+- Python-based framework that communicates with Broadcom/Cypress BT chips through the HCI vendor command interface.
+- Exploits the "Patchram" mechanism: Broadcom/Cypress BT controllers have a hardware feature that allows runtime patching of ROM firmware by redirecting execution at specific addresses to RAM patches.
+- InternalBlue can read/write BT controller RAM, set breakpoints, hook functions, and inject custom code — all through the host's HCI interface (no JTAG required).
+
+**Supported chips:** Broadcom BCM4335–BCM4389, Cypress CYW20735, CYW20819. Limited to Broadcom/Cypress architecture.
+
+**Attack capabilities:**
+1. **LMP monitoring:** Capture raw LMP packets that are normally filtered by the controller before reaching the host.
+2. **Packet injection:** Inject arbitrary LMP/LL packets from the controller.
+3. **Firmware function hooking:** Redirect BT stack functions to custom handlers in RAM.
+4. **Crypto interception:** Hook encryption functions to capture keys or bypass encryption.
+
+**Automotive relevance:** Broadcom/Cypress combo WiFi+BT chips (BCM4356, BCM4359, CYW89459) are extremely common in automotive IVI systems (used by Harman, Continental, Bosch). InternalBlue on a compromised IVI could monitor all BT traffic or inject packets.
+
+#### Frankenstein — BT Firmware Emulation for Fuzzing
+
+**Publication:** USENIX Security 2020
+
+**Concept:** Emulate Broadcom BT controller firmware in a Linux user-space process. Enables fuzzing the BT firmware with sanitizers (ASan, MSan) and coverage-guided feedback without needing physical hardware in the loop.
+
+**Discovered CVEs:**
+| CVE | Description |
+|-----|-------------|
+| CVE-2019-11516 | Heap overflow in Broadcom BT firmware WLAN coexistence handler |
+| CVE-2019-13916 | Use-after-free in BT firmware ACL handling |
+| CVE-2019-18614 | Heap buffer overflow in BT firmware during LMP feature response parsing |
+
+**Methodology:**
+1. Extract firmware from a Broadcom BT chip (via InternalBlue RAM dump or flash read).
+2. Identify hardware MMIO regions and stub them in the emulator.
+3. Compile firmware functions as a Linux shared library using a custom linker script.
+4. Attach AFL/libFuzzer to the emulated packet-parsing entry points.
+5. Crashes in the emulator correspond to crashes on real hardware.
+
+#### Spectra — WiFi-BT Coexistence Attack
+
+**Publication:** Black Hat USA 2020
+
+**Core insight:** Broadcom/Cypress combo chips share physical memory between the WiFi and BT firmware. The coexistence interface (a shared memory region for coordinating spectrum access) has no access control.
+
+**Attack:** Achieve code execution on one radio (e.g., WiFi via a known WiFi firmware exploit), then pivot to the other radio (BT) through the shared memory region. Demonstrated WiFi→BT and BT→WiFi code execution escalation.
+
+**Automotive IVI threat:** A WiFi exploit against an IVI's combo chip could pivot to compromise the BT controller, gaining access to all paired phone data, HFP audio, and potentially phone-as-a-key BLE sessions.
+
+### 7.6 BlueBorne — Cross-Platform Zero-Click BT RCE (Armis, 2017)
+
+**Scope:** 8 zero-day vulnerabilities across Android, iOS, Windows, and Linux Bluetooth implementations. ~5.3 billion devices affected.
+
+**Key CVE for automotive Linux IVI:**
+
+**CVE-2017-1000251 — Linux Kernel L2CAP RCE:**
+- Stack buffer overflow in `l2cap_parse_conf_rsp()` in the Linux kernel's Bluetooth subsystem.
+- Triggered by a malformed L2CAP configuration response packet.
+- No pairing or authentication required — the attacker needs only the target's BD_ADDR (obtainable from BT scanning).
+- Zero-click: no user interaction. The BT stack processes incoming L2CAP packets automatically.
+- Achieved full kernel code execution on Linux.
+
+**Attack requirements:**
+1. Target device must have BT enabled and discoverable (or attacker knows BD_ADDR).
+2. Attacker sends crafted L2CAP packets.
+3. No pairing, no user interaction, no visibility required (BD_ADDR can be brute-forced for known OUI prefixes).
+
+**Automotive impact:** Linux-based IVI systems (Android Automotive, AGL, custom Yocto builds) running unpatched kernels were directly vulnerable. Since the IVI's BT is always on and discoverable for phone pairing, the attack surface is persistently exposed.
+
+**Android CVEs (CVE-2017-0781, CVE-2017-0782):** BNEP and PAN heap overflow bugs in Android's Bluetooth stack — also relevant to Android Auto head units.
+
+### 7.7 BLE Sniffing and Crypto Attacks (Mike Ryan)
+
+**Publication:** "Bluetooth: With Low Energy Comes Low Security," USENIX WOOT 2013.
+
+**Ubertooth BLE sniffing:**
+- Ubertooth One: open-source 2.4 GHz SDR designed for Bluetooth research.
+- Captures raw BLE advertising and data channel packets.
+- Can follow BLE connections by capturing the connection initiation (CONNECT_IND) and tracking the hop sequence.
+
+**crackle — BLE Legacy Pairing Key Recovery:**
+- Tool that brute-forces the BLE 4.0/4.1 Temporary Key (TK) used in legacy "Just Works" and "6-digit passkey" pairing.
+- Just Works: TK = 0. No brute-force needed — passively sniff the pairing exchange and derive the Short Term Key (STK) and Long Term Key (LTK).
+- 6-digit passkey: TK = 000000–999999. Brute-force the 1 million possibilities against the captured pairing exchange. Completes in seconds.
+- Once TK is recovered, STK and LTK are derived. All subsequent encrypted traffic on that link can be decrypted.
+
+**Limitation:** Only works against BLE 4.0/4.1 legacy pairing. BLE 4.2+ Secure Connections uses ECDH key exchange, making passive sniffing insufficient.
+
+**Automotive application:** Many BLE accessories (OBD-II dongles, TPMS monitors, aftermarket PaaK retrofits) still use legacy Just Works pairing for simplicity. crackle can recover the LTK from a captured pairing exchange and decrypt all subsequent BLE traffic to/from the device.
+
+### 7.8 BLE Hijacking and Multi-Protocol Analysis (Damien Cauquil, Virtualabs/Quarkslab)
+
+#### btlejack — BLE Connection Hijacking
+
+**Publication:** DEF CON 26 (2018)
+
+**Hardware:** 1–3 BBC micro:bit boards (nRF51822-based, ~$15 each). One micro:bit can sniff a single advertising channel; three cover all three channels for reliable connection capture.
+
+**Capabilities:**
+1. **Sniff existing BLE connections:** Capture CONNECT_IND, derive hop increment and channel map, follow the connection across channels.
+2. **Jam and hijack:** Jam the master's transmissions on the current data channel, causing the slave to lose sync with the legitimate master. The attacker then takes over as the new master, inheriting the connection parameters.
+3. **Man-in-the-middle:** Relay packets between master and slave while inspecting or modifying traffic.
+
+**Limitation:** Hijacking works against unencrypted connections or connections where the attacker has the LTK (from crackle or key extraction). Encrypted connections with unknown keys can be jammed but not hijacked transparently.
+
+#### WHAD — Wireless Hacking and Auditing Daemon
+
+**Publication:** DEF CON 32 (2024)
+
+**Architecture:** Multi-protocol wireless hacking framework supporting BLE, Bluetooth Classic, ZigBee, and proprietary 2.4 GHz protocols through a unified Python API.
+
+**Supported hardware:** Ubertooth One, HackRF One, nRF52840 dongles, Yard Stick One, TP-Link Archer T2U (RTL8812AU), micro:bit.
+
+**Capabilities:**
+- Protocol-agnostic packet capture and injection.
+- BLE GATT exploration, characteristic read/write/notification.
+- BLE connection hijacking (similar to btlejack but integrated into a larger framework).
+- ZigBee network discovery and injection.
+- Replay and fuzzing across protocols.
+
+### 7.9 Automotive Bluetooth Chip Overlap Analysis
+
+Modern vehicles use a concentrated set of Bluetooth chipsets. Understanding which chips are in which vehicles maps directly to which attacks apply:
+
+| Chipset Family | Typical Vehicle Use | Applicable Attacks |
+|---------------|--------------------|--------------------|
+| Broadcom/Cypress BCM4356/59, CYW89459 | IVI (Harman, Continental, Bosch head units) | InternalBlue, Spectra, Frankenstein CVEs, BlueBorne (Linux), BrakTooth (CYW20735) |
+| Qualcomm WCN3990/WCN6856 | Android Auto IVI, telematics | BrakTooth, KNOB/BIAS/BLUFFS |
+| TI CC2564C/CC2640R2 | BLE key fobs, TPMS, OBD-II dongles | BrakTooth (CC2564C), SweynTooth (CC2640R2), Kovah RCE (CC256x) |
+| Silicon Labs EFR32 | PaaK BLE modules, tire pressure sensors | Kovah RCE (CVE-2020-15531), SweynTooth |
+| NXP KW41Z/KW36 | BLE automotive modules | SweynTooth |
+| Intel AX200/AX201 | Some IVI systems | KNOB/BIAS/BLUFFS, BlueBorne (Linux host) |
+| Infineon/Cypress CYW20735B1 | Automotive BLE modules | BrakTooth (CVE-2021-34145–34148) |
+
+### 7.10 Bluetooth Assessment Workflow
+
+**Phase 1 — Reconnaissance:**
+1. Blue2thprinting or `hcitool scan` / `hcitool lescan` to enumerate BT/BLE devices.
+2. Capture BD_ADDR, device class, LMP version, manufacturer, BLE advertising data.
+3. SDP query (BR/EDR) to enumerate supported profiles (HFP, A2DP, PAN, SPP, etc.).
+4. BLE GATT enumeration to map services and characteristics.
+5. Cross-reference chipset against known vulnerability database (BrakTooth, SweynTooth, etc.).
+
+**Phase 2 — Protocol-Level Testing:**
+1. KNOB test: attempt connection with entropy negotiation monitoring. Check if target accepts 1-byte entropy.
+2. BIAS test: attempt reconnection with role-switch bypass. Check if target performs mutual authentication.
+3. BLUFFS test: monitor session key derivation for nonce reuse.
+4. Use BlueToolkit for automated scanning of known protocol-level vulnerabilities.
+
+**Phase 3 — BLE-Specific Testing:**
+1. Capture BLE pairing exchange with Ubertooth One.
+2. Run crackle against captured pairing to recover TK/LTK (legacy pairing only).
+3. If PaaK system: test BLE relay attack with two BLE adapters.
+4. Enumerate GATT characteristics for writable handles, check for unauthenticated writes.
+5. btlejack: attempt connection hijacking on unencrypted or LTK-known connections.
+
+**Phase 4 — Firmware-Level Testing:**
+1. Identify BT chipset (from FCC filings, teardown, or BLE advertising data).
+2. If Broadcom/Cypress: deploy InternalBlue for LMP monitoring and firmware inspection.
+3. Extract firmware (JTAG/SWD for the BT controller, or InternalBlue RAM dump).
+4. Static analysis in Ghidra — focus on HCI command handlers, LMP/LL parsers, SMP handlers.
+5. Fuzz with BrakTooth methodology (ESP-WROVER-KIT) or Frankenstein emulator.
+
+**Phase 5 — Automotive Integration Testing:**
+1. Test IVI BT behavior when paired phone is impersonated (BIAS).
+2. Test PaaK relay resistance — measure if vehicle enforces timing bounds.
+3. Test BT-WiFi coexistence boundary on combo chips (Spectra-class attacks).
+4. Map BT controller to host communication bus (UART/SPI/SDIO) for lateral movement assessment.
+5. Test what vehicle functions are accessible via BT profiles (OBD-II over SPP, steering wheel controls via HID, contact sync via PBAP).
+
+### 7.11 Bluetooth-Specific Hardware Tools
+
+| Tool | Purpose | Approximate Cost |
+|------|---------|-----------------|
+| Ubertooth One | BLE sniffing, BT spectrum analysis, raw packet capture | $120 |
+| ESP-WROVER-KIT | BrakTooth/SweynTooth fuzzing platform | $20 |
+| nRF52840 Dongle | BLE sniffing, WHAD, Zephyr-based BLE testing | $10 |
+| BBC micro:bit (x3) | btlejack BLE connection hijacking | $15 each |
+| Raspberry Pi 4 (x2) | BLE relay attack (Khan methodology) | $35 each |
+| HackRF One | Wideband 2.4 GHz analysis, WHAD backend | $350 |
+| Sena UD100-G03 (Class 1 BT adapter) | Extended-range BR/EDR operations | $40 |
+
+---
+
+## 8. CAN Bus and Automotive Protocol Research (Willem Melching)
 
 Melching (founder of I CAN Hack, former Head of openpilot at comma.ai, 3x DEF CON Car Hacking Village Black Badge winner) has produced the most detailed publicly documented automotive ECU attack chains.
 
-### 7.1 CAN Bus Reverse Engineering Methodology
+### 8.1 CAN Bus Reverse Engineering Methodology
 
 **Step 1 -- Physical connection and capture:**
 - Hardware: comma.ai panda (primary), CANtact, Vector, Peak, SocketCAN.
@@ -661,7 +1023,7 @@ The most significant publicly documented automotive security research chain. Pre
 
 ---
 
-## 8. Automotive Web/API Attack Surface (Sam Curry)
+## 9. Automotive Web/API Attack Surface (Sam Curry)
 
 Curry (formerly Yuga Labs, founder of Palisade) led a team that disclosed vulnerabilities across 16+ OEMs affecting hundreds of millions of vehicles, demonstrating that the automotive attack surface extends far beyond CAN bus and firmware.
 
@@ -767,7 +1129,7 @@ Curry's work demonstrates that:
 
 ---
 
-## 9. Automotive RF and Head Unit Research (Danilo Erazo)
+## 10. Automotive RF and Head Unit Research (Danilo Erazo)
 
 Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob RF security and infotainment system exploitation.
 
@@ -813,9 +1175,9 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 
 ---
 
-## 10. Equipment Reference
+## 11. Equipment Reference
 
-### 10.1 Logic Analyzers
+### 11.1 Logic Analyzers
 
 | Model | Channels | Max Rate | Price |
 |-------|----------|----------|-------|
@@ -823,7 +1185,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Saleae Logic Pro 16 | 16 digital + 16 analog | 500 MSPS | ~$1,500 |
 | DSLogic Plus | 16 digital | 400 MSPS | ~$150 |
 
-### 10.2 Oscilloscopes
+### 11.2 Oscilloscopes
 
 | Model | Channels | Bandwidth | Price |
 |-------|----------|-----------|-------|
@@ -831,7 +1193,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | PicoScope 4425A | 4 | 20 MHz (automotive-specific SW) | ~$1,500 |
 | Siglent SDS1204X-E | 4 | 200 MHz | ~$500 |
 
-### 10.3 Programmers
+### 11.3 Programmers
 
 | Model | Interface | Price |
 |-------|-----------|-------|
@@ -840,7 +1202,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Xeltek SuperPro 6100N | ZIF socket, 20K+ devices | ~$1,000-2,000 |
 | Bus Pirate | SPI/I2C/UART/1-Wire | ~$30 |
 
-### 10.4 Debug Probes
+### 11.4 Debug Probes
 
 | Model | Architectures | Price |
 |-------|---------------|-------|
@@ -850,7 +1212,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | ST-Link V2/V3 | STM32 only | $3 (clone) / $35 |
 | PEmicro Multilink | ARM Cortex, NXP | $100-300 |
 
-### 10.5 CAN Bus Interfaces
+### 11.5 CAN Bus Interfaces
 
 | Model | Features |
 |-------|----------|
@@ -860,7 +1222,7 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | Intrepid ValueCAN | Professional, multi-bus, J2534 |
 | Vector VN1610/VN1630 | Industry standard for OEM work, CANoe/CANalyzer |
 
-### 10.6 RF/Wireless
+### 11.6 RF/Wireless
 
 | Tool | Use Case |
 |------|----------|
@@ -869,7 +1231,22 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 | RTL-SDR | Receive-only SDR (~$25, passive monitoring) |
 | ChipWhisperer Husky | Voltage glitching, side-channel analysis |
 
-### 10.7 Soldering/Rework
+### 11.7 Bluetooth/BLE
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| Ubertooth One | BLE sniffing, BT spectrum analysis, raw packet capture | ~$120 |
+| ESP-WROVER-KIT | BrakTooth/SweynTooth LMP/LL fuzzing | ~$20 |
+| nRF52840 Dongle (Nordic) | BLE sniffing, WHAD, custom BLE testing | ~$10 |
+| BBC micro:bit (x3) | btlejack BLE connection hijacking | ~$15 each |
+| Raspberry Pi 4 (x2) | BLE relay attacks (Khan methodology) | ~$35 each |
+| Sena UD100-G03 | Class 1 long-range BR/EDR adapter | ~$40 |
+| BlueToolkit (software) | Automated BT vulnerability scanning | Free/OSS |
+| InternalBlue (software) | Broadcom/Cypress firmware patching | Free/OSS |
+| crackle (software) | BLE legacy pairing key brute-force | Free/OSS |
+| WHAD (software) | Multi-protocol wireless hacking framework | Free/OSS |
+
+### 11.8 Soldering/Rework
 
 | Equipment | Models |
 |-----------|--------|
@@ -880,9 +1257,9 @@ Erazo (PCAutomotive, Budapest; founder of Reverse Everything) focuses on key fob
 
 ---
 
-## 11. Threat Modeling Integration
+## 12. Threat Modeling Integration
 
-### 11.1 Attack Surface Map (by Domain)
+### 12.1 Attack Surface Map (by Domain)
 
 ```
 VEHICLE ATTACK SURFACES
@@ -907,11 +1284,23 @@ VEHICLE ATTACK SURFACES
 |   +-- Secure boot bypass via malicious media (Erazo: KIA PNG)
 |   +-- DMA-based attacks (Scharnowski: GDMA)
 |
-+-- Wireless
++-- Wireless (RF/RFID)
 |   +-- Key fob replay/brute-force (Erazo: EV1527 fixed codes)
 |   +-- RFID immobilizer attacks (Herrmann: Proxmark3 Crypto-1/iCLASS)
 |   +-- NFC relay for keyless entry (Herrmann: internet relay methodology)
-|   +-- BLE attacks on connected devices (Giese: Ecovacs 130m BLE takeover)
+|
++-- Bluetooth / BLE
+|   +-- Protocol-level: KNOB/BIAS/BLUFFS (Antonioli: all tested IVIs vulnerable)
+|   +-- BLE relay for phone-as-a-key (Khan: Tesla Model 3/Y, 8ms latency)
+|   +-- BT Classic baseband fuzzing (BrakTooth: ESP32/Qualcomm/Cypress/TI RCE/DoS)
+|   +-- BLE stack fuzzing (SweynTooth: TI/NXP/Cypress/Dialog/STMicro)
+|   +-- BLE firmware RCE (Kovah: Silicon Labs EFR32, TI CC256x)
+|   +-- BT firmware patching/hooking (Classen: InternalBlue on Broadcom/Cypress)
+|   +-- WiFi-BT coexistence pivot (Classen: Spectra, combo chip shared memory)
+|   +-- Zero-click L2CAP kernel RCE (BlueBorne: Linux IVI, Android Auto)
+|   +-- BLE legacy pairing crypto (Ryan: crackle, Just Works TK recovery)
+|   +-- BLE connection hijacking (Cauquil: btlejack, micro:bit based)
+|   +-- Automotive-wide scanning (BlueToolkit: 64 vulns across 22 car models)
 |
 +-- Telematics / Connected Services
 |   +-- API authentication bypass (Curry: VIN-only, CRLF injection)
@@ -926,7 +1315,7 @@ VEHICLE ATTACK SURFACES
     +-- Cross-device worm propagation via charging network
 ```
 
-### 11.2 Testing Procedure Template
+### 12.2 Testing Procedure Template
 
 For each attack surface, the testing procedure follows:
 
@@ -934,18 +1323,21 @@ For each attack surface, the testing procedure follows:
 - Hardware: PCB photography, component identification, datasheet collection.
 - Network: CAN traffic capture, bus topology mapping, gateway identification.
 - Wireless: RF spectrum analysis, protocol identification.
+- Bluetooth: BT/BLE scan, chipset fingerprinting (Blue2thprinting), profile/GATT enumeration.
 - Web/API: subdomain enumeration, mobile app JS extraction, API route discovery.
 
 **2. Access:**
 - Hardware: UART shell, JTAG/SWD connection, SPI flash read.
 - Network: UDS session establishment, security access attempts.
 - Wireless: signal capture, key recovery.
+- Bluetooth: KNOB/BIAS/BLUFFS protocol tests, BLE pairing capture, LMP fuzzing.
 - Web/API: authentication testing, registration flow abuse.
 
 **3. Exploitation:**
 - Hardware: firmware extraction, bootloader analysis, fault injection.
 - Network: message injection, firmware upload, key extraction.
 - Wireless: replay, relay, brute-force.
+- Bluetooth: BLE relay (PaaK), firmware RCE, BT impersonation, connection hijacking.
 - Web/API: IDOR, privilege escalation, command execution.
 
 **4. Validation:**
@@ -954,18 +1346,26 @@ For each attack surface, the testing procedure follows:
 - Assess blast radius (single vehicle vs fleet-wide).
 - Test vendor mitigations.
 
-### 11.3 Key Research Sources
+### 12.3 Key Research Sources
 
 | Researcher | Domain | Key Repos / Resources |
 |-----------|--------|----------------------|
 | Tobias Scharnowski | Firmware rehosting/fuzzing | `fuzzware-fuzzer/fuzzware`, `fuzzware-fuzzer/hoedur-experiments` |
 | Dennis Giese | Secure boot bypass | `github.com/dgiese/dustcloud`, dontvacuum.me |
 | Christian Herrmann | RFID/NFC | `RfidResearchGroup/proxmark3`, `iceman1001/mf_nonce_brute` |
+| Daniele Antonioli | BT protocol attacks | KNOB/BIAS/BLUFFS papers, BlueToolkit |
+| Matheus Garbelini (ASSET) | BT baseband fuzzing | BrakTooth, SweynTooth |
+| Sultan Qasim Khan | BLE relay | NCC Group research, Hardwear.io 2022 |
+| Xeno & Veronica Kovah | BLE firmware exploitation | Dark Mentor LLC, Blue2thprinting |
+| Jiska Classen | BT firmware analysis | `seemoo-lab/internalblue`, `seemoo-lab/frankenstein`, Spectra |
+| Armis Research | Cross-platform BT RCE | BlueBorne (2017) |
+| Mike Ryan | BLE crypto/sniffing | crackle, Ubertooth |
+| Damien Cauquil | BLE hijacking | btlejack, WHAD framework |
 | Willem Melching | CAN/automotive | `I-CAN-hack/secoc`, `I-CAN-hack/pq-flasher`, `I-CAN-hack/flexray-interceptor`, `I-CAN-hack/rh850-glitch` |
 | Sam Curry | Web/API automotive | samcurry.net |
 | Danilo Erazo | RF/head units | `revers3everything/AutoRFKiller`, `revers3everything/hack-iRTOS` |
 
-### 11.4 Standards and Regulations
+### 12.4 Standards and Regulations
 
 | Standard | Scope |
 |----------|-------|
@@ -979,4 +1379,6 @@ For each attack surface, the testing procedure follows:
 | SAE J3101 | HSM requirements (physical attack resistance) |
 | ISO 26262 | Functional safety |
 | ISO/SAE 21434 | Automotive cybersecurity engineering |
+| Bluetooth Core Spec 5.4 | BR/EDR and BLE protocol (KNOB/BIAS/BLUFFS errata apply) |
+| Bluetooth Core Spec 6.0 | Channel sounding for secure ranging (BLE relay defense) |
 | UNECE R155/R156 | Vehicle cybersecurity and software update regulations |
