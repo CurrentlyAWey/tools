@@ -20,8 +20,10 @@ A practitioner's reference for hardware security researchers working in automoti
 12. [Automotive Ethernet Security](#12-automotive-ethernet-security)
 13. [Zonal ECU Architecture Security](#13-zonal-ecu-architecture-security)
 14. [EVSE/Charging Infrastructure Attack Methodology](#14-evsecharging-infrastructure-attack-methodology)
-15. [Equipment Reference](#15-equipment-reference)
-16. [Threat Modeling Integration](#16-threat-modeling-integration)
+15. [Fault Injection and Secure Boot Attack Research](#15-fault-injection-and-secure-boot-attack-research)
+16. [Side-Channel Analysis](#16-side-channel-analysis)
+17. [Equipment Reference](#17-equipment-reference)
+18. [Threat Modeling Integration](#18-threat-modeling-integration)
 
 ---
 
@@ -1701,9 +1703,301 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 
 ---
 
-## 15. Equipment Reference
+## 15. Fault Injection and Secure Boot Attack Research
 
-### 15.1 Logic Analyzers
+### 15.1 Fault Injection Fundamentals
+
+Fault injection exploits the gap between a chip's logical security model and its physical reality. Every digital circuit relies on stable voltage, clock, and electromagnetic environment. Deliberately disrupting these during security-critical operations (signature verification, key comparison, privilege checks) can corrupt the outcome, bypassing protections that are logically sound.
+
+**Fault injection techniques:**
+
+| Technique | Mechanism | Precision | Equipment Cost | Invasiveness |
+|-----------|-----------|-----------|---------------|-------------|
+| Voltage glitching | Brief voltage drop/spike on power rail | ~10ns resolution | $100-500 (crowbar + Pico/FPGA) | Non-invasive (external pin) |
+| Clock glitching | Brief clock frequency increase | Single-cycle | $100-500 (FPGA/ChipWhisperer) | Non-invasive (external pin) |
+| EMFI (Electromagnetic) | EM pulse via coil near die | ~1mm spatial | $2,000-10,000 (Riscure EM-FI) | Non-invasive (no decap required for large features) |
+| Laser fault injection | Focused laser on exposed die | ~1um spatial | $50,000+ (Riscure/Hamamatsu) | Semi-invasive (requires decapsulation) |
+| Body biasing injection | Voltage applied to substrate | Broad | $500-2,000 | Semi-invasive (backside access) |
+
+**What a fault does at the gate level:** A voltage glitch during a clock edge causes setup/hold time violations in flip-flops. The resulting bit flips are probabilistic -- the attacker controls when and where (spatially, for laser/EMFI) the fault occurs, but not which exact bits flip. Success requires repeated attempts with parameter sweeps.
+
+### 15.2 Secure Boot Bypass via Fault Injection (Cristofaro Mune)
+
+Mune (Riscure, now Keysight) developed the systematic methodology for attacking secure boot chains through fault injection, presented across Hardwear.io, Black Hat, and RECON conferences.
+
+**Core insight:** A secure boot chain is a sequential series of signature verifications. Each stage verifies the next before transferring control. The attacker only needs to corrupt ONE verification to break the entire chain. The optimal target is the first mutable verification stage -- the point where ROM (immutable) transfers trust to flash (mutable).
+
+**Attacking ARM TrustZone Secure Boot (Hardwear.io 2017):**
+
+Target: ARM Cortex-A processor with TrustZone-based secure boot.
+
+Attack methodology:
+1. **Chain analysis:** Map the full boot sequence: BootROM -> BL1 (trusted firmware) -> BL2 (trusted bootloader) -> BL31 (secure monitor) -> BL33 (normal world bootloader) -> OS.
+2. **Target selection:** Identify which stages perform signature verification and which are ROM vs. flash-resident.
+3. **Timing characterization:** Use power trace (oscilloscope on VCC) or EM probe to identify the signature verification window -- RSA/ECDSA verification creates a distinctive power signature lasting milliseconds.
+4. **Glitch parameter search:** Sweep voltage drop amplitude (typically 0.3-0.8V below nominal), glitch width (5-50ns), and timing offset relative to trigger point.
+5. **Verification bypass:** Successful glitch during the final comparison (memcmp of computed vs. expected hash, or branch on verification result) causes the check to pass with invalid firmware.
+
+**Key findings:**
+- The verification function's return value (typically 0 = success, nonzero = failure) is the highest-value target -- a single bit flip in the return value or the conditional branch bypasses all cryptographic strength.
+- RSA-PSS and ECDSA are equally vulnerable at the comparison stage -- the cryptographic algorithm strength is irrelevant when the fault targets the result check.
+- Countermeasure: double-check verification (verify twice, compare results) raises the bar but is still vulnerable to repeated or precisely timed faults.
+
+**Automotive relevance:** Automotive ECUs use identical ARM TrustZone and secure boot architectures. AURIX TriCore and RH850 have equivalent HSM-based secure boot that presents the same attack surface at the verification stage.
+
+### 15.3 Voltage Fault Injection on ARM (Niek Timmers)
+
+Timmers (Riscure, now independent) produced the definitive publications on voltage glitching against ARM processors.
+
+**"Controlling PC on ARM Using Fault Injection" (FDTC 2016):**
+
+Demonstrated that voltage glitching an ARM Cortex-A processor during instruction execution can corrupt the program counter (PC), redirecting execution to an attacker-controlled address. This converts a fault injection into arbitrary code execution -- not just a bypass.
+
+Key results:
+- Single glitch -> PC corruption with controllable offset.
+- Attacker pre-positions shellcode in memory (e.g., via DMA, debug interface, or normal user-space allocation).
+- Glitch redirects PC to shellcode location.
+- Demonstrated on Raspberry Pi (BCM2835, ARM11) and i.MX53 (Cortex-A8).
+
+**"Escalating Privileges in Linux Using Voltage Fault Injection" (FDTC 2017, with Mune):**
+
+Target: Linux kernel privilege check on ARM.
+
+Attack chain:
+1. Normal user-space process calls a privileged operation (e.g., `setuid(0)`).
+2. Kernel checks credentials -- the `if (uid != 0) return -EPERM;` branch.
+3. Voltage glitch timed to the credential check corrupts the branch outcome.
+4. Kernel grants root privileges to unprivileged process.
+
+Equipment: ChipWhisperer-Lite ($250) + crowbar MOSFET circuit + GPIO trigger from target.
+
+**Timing the glitch (Timmers methodology):**
+1. Insert a software trigger (GPIO toggle) near the target operation.
+2. Sweep glitch timing in 1ns steps across a window around the trigger.
+3. Record outcomes: normal (no effect), reset (too aggressive), interesting (corrupted behavior).
+4. Narrow the parameter space to the "interesting" region.
+5. Repeat with finer resolution until reliable bypass achieved.
+
+**"Bypassing Secure Boot Using Fault Injection" (Riscure whitepaper):**
+
+Generalized secure boot bypass methodology applicable to any processor:
+1. Identify the signature verification function in the bootloader.
+2. Determine when it executes (power/EM side-channel trace during boot).
+3. Apply fault during the verification result check.
+4. Boot unsigned/modified firmware.
+
+Demonstrated bypass times: typically 100-10,000 attempts with voltage glitching, achievable in minutes to hours depending on parameter search space.
+
+### 15.4 Electromagnetic Fault Injection (EMFI)
+
+EMFI uses a coil driven by a high-voltage pulse to induce currents in the chip die, causing localized faults without modifying the power supply.
+
+**Advantages over voltage glitching:**
+- Spatial selectivity: faults can target specific die regions.
+- Non-invasive: no electrical connection to the target needed (coil held above package).
+- Bypasses on-chip voltage glitch detectors (no change to external VCC).
+
+**Equipment:**
+- Riscure EM-FI Transient Probe (~$5,000-10,000): professional EMFI tool with precision XYZ positioning.
+- DIY: high-voltage pulser (e.g., PicoScope signal generator + MOSFET driver) + hand-wound coil. Less precise but functional for research.
+- ChipWhisperer Husky with CW521 EM Probe: mid-range option (~$1,500 total).
+
+**EMFI for secure boot bypass:** Position coil over the processor die area responsible for boot code execution. Trigger EMFI pulse during signature verification window. Spatial scanning (XY grid) + timing sweep to find the vulnerable spot.
+
+### 15.5 Automotive Fault Injection Applications
+
+**Direct automotive precedent:**
+- **Melching RH850 glitch (Section 8.4):** Voltage glitching to bypass programmer-disabled check on Renesas RH850 in Toyota EPS. Crowbar circuit + Raspberry Pi Pico. Both VCL pins must be glitched simultaneously (dual-core lockstep).
+- **Timmers/Mune Linux privilege escalation:** Directly applicable to Linux-based IVI systems and gateway ECUs running Linux.
+
+**High-value automotive targets for fault injection:**
+1. **Secure boot on AURIX TriCore:** HSM verifies application firmware signature at boot. Glitch during HSM verification -> boot unsigned firmware.
+2. **RH850 ICU-M HSM:** Similar secure boot chain. Debug access check bypassable via glitching (demonstrated by Melching).
+3. **NXP S32K3 HSE:** Lifecycle-based debug authentication. Glitch during lifecycle check -> debug access on production devices.
+4. **Qualcomm/NXP i.MX application processors (IVI):** ARM TrustZone secure boot chain. Timmers' methodology directly applicable.
+5. **OTA update verification:** Glitch during firmware signature check in the update agent -> install modified firmware.
+
+**Countermeasures and their limitations:**
+
+| Countermeasure | Effectiveness | Bypass |
+|---------------|--------------|--------|
+| Voltage glitch detectors | Catches simple glitches | EMFI bypasses; very short glitches may evade |
+| Double verification | Requires two faults | Repeated glitching; both checks in same timing window |
+| Instruction duplication | Requires fault on both copies | Laser/EMFI spatial targeting |
+| Sensor mesh (tamper detect) | Detects decapsulation | Non-invasive EMFI; voltage glitching without decap |
+| Randomized timing (jitter) | Widens search space | More attempts needed, not a fundamental barrier |
+
+### 15.6 Fault Injection Threat Model
+
+| Attack | Target | Prerequisite | Impact | Repeatability |
+|--------|--------|-------------|--------|---------------|
+| Secure boot bypass (VGlitch) | Boot signature verification | Physical access + power rail tap | Boot unsigned firmware | Per-ECU, minutes to hours |
+| Debug unlock (VGlitch) | Debug access check | Physical access + power rail tap | Full firmware dump/debug | Per-ECU (Melching RH850 demonstrated) |
+| Privilege escalation (VGlitch) | Linux kernel credential check | Physical access + power rail tap | Root on Linux ECU | Per-device, applicable to IVI |
+| PC corruption -> RCE | Instruction execution | Physical access + power rail tap | Arbitrary code execution | Probabilistic, requires parameter tuning |
+| Secure boot bypass (EMFI) | Boot signature verification | Physical access + EM probe | Boot unsigned firmware | Per-ECU, bypasses glitch detectors |
+| Key extraction (DFA) | Crypto operation | Physical access + fault + traces | Secret key recovery | Per-key, requires multiple faulted operations |
+
+---
+
+## 16. Side-Channel Analysis
+
+### 16.1 Power Analysis Fundamentals (Stefan Mangard, TU Graz)
+
+Mangard (TU Graz, now also NXP Semiconductors) authored "Power Analysis Attacks: Revealing the Secrets of Smart Cards" (Springer, 2007, with Elisabeth Oswald and Thomas Popp) -- the foundational textbook for hardware side-channel analysis.
+
+**Physical basis:** CMOS logic gates consume measurable current during state transitions (0->1 and 1->0). The instantaneous power consumption of a chip correlates with the data being processed. This creates an information leakage channel from the physical layer to an external observer with an oscilloscope on the power supply.
+
+**Simple Power Analysis (SPA):**
+- Direct visual inspection of a single power trace during cryptographic operation.
+- AES rounds, RSA square-and-multiply pattern visible in the trace.
+- RSA: square operations (short pattern) vs multiply operations (longer pattern) reveal individual key bits.
+- Requires: oscilloscope, current probe or shunt resistor on VCC/GND.
+
+**Differential Power Analysis (DPA, Kocher et al. 1999):**
+- Statistical analysis of many power traces (hundreds to thousands) captured during repeated cryptographic operations with known or partially known inputs.
+- Attack model: hypothesize a subkey value -> predict intermediate value (e.g., S-box output) -> correlate prediction with measured power at that time point.
+- The correct subkey hypothesis produces a statistically significant correlation; incorrect hypotheses produce noise.
+- Breaks AES-128 key byte-by-byte: 16 x 256 hypotheses = 4,096 correlation tests.
+
+**Correlation Power Analysis (CPA, Brier et al. 2004):**
+- Refined DPA using Pearson correlation coefficient with a power model (Hamming weight or Hamming distance of intermediate values).
+- More efficient: requires fewer traces than classical DPA.
+- Standard attack for AES, DES, and other block ciphers in hardware.
+
+**Electromagnetic Analysis (EMA/DEMA):**
+- Same statistical methods as DPA/CPA but using electromagnetic emanations instead of power consumption.
+- EM probe (near-field) placed close to the chip surface captures local emissions.
+- Advantages: spatial resolution (different chip regions emit independently), non-invasive, works even with on-chip power filtering/decoupling.
+
+**Template Attacks (Chari et al. 2002):**
+- Most powerful side-channel attack in an information-theoretic sense.
+- Phase 1 (profiling): attacker has an identical device with known key. Captures many traces, builds multivariate Gaussian templates for each possible key value.
+- Phase 2 (attack): capture a single trace from the target device. Maximum likelihood classification against templates.
+- Can succeed with as few as ONE trace from the target.
+
+### 16.2 Microarchitectural Side Channels (TU Graz -- Gruss, Lipp, Schwarz)
+
+The TU Graz IAIK group (Daniel Gruss, Moritz Lipp, Michael Schwarz, with collaborators) discovered the class of microarchitectural side-channel attacks that broke fundamental CPU security assumptions.
+
+**Meltdown (CVE-2017-5754, 2018):**
+- Exploits out-of-order execution on Intel CPUs to read arbitrary kernel memory from user space.
+- CPU speculatively accesses kernel memory before the permission check completes; speculative access leaves cache footprint.
+- Attacker measures cache timing (Flush+Reload) to extract the speculatively accessed data.
+- Breaks kernel address space layout randomization (KASLR) and all kernel memory isolation.
+- Affected: all Intel CPUs from 2011-2018, some ARM Cortex-A75.
+
+**Spectre (CVE-2017-5753 / CVE-2017-5715, 2018, with Paul Kocher et al.):**
+- Variant 1 (bounds check bypass): Speculative execution past array bounds check leaks out-of-bounds data through cache side channel.
+- Variant 2 (branch target injection): Attacker trains the branch predictor to speculatively execute attacker-chosen code (gadgets) in victim's context.
+- Affects virtually all modern CPUs (Intel, AMD, ARM).
+- Much harder to mitigate than Meltdown; requires software changes (retpolines, LFENCE) and microcode updates.
+
+**Cache Side-Channel Primitives:**
+
+| Technique | Mechanism | Shared Resource | Resolution |
+|-----------|-----------|----------------|------------|
+| Flush+Reload | Evict cache line, time reload | Shared memory (e.g., shared library) | Cache line (64 bytes) |
+| Prime+Probe | Fill cache set, time own access | Cache set | Cache set |
+| Evict+Reload | Evict via cache contention | Cache set | Cache set |
+| Flush+Flush | Evict, time the flush itself | Shared memory | Cache line |
+
+**Platypus (2020, Lipp et al.):**
+- Software-based power side channel using Intel RAPL (Running Average Power Limit) interface.
+- No physical access required -- reads power consumption from software via unprivileged MSR.
+- Demonstrated AES key recovery and SGX enclave data extraction through software power monitoring.
+
+**Automotive relevance of microarchitectural attacks:**
+- **Zonal HPC platforms** consolidate IVI (untrusted, internet-connected) and ADAS (safety-critical) on a single high-performance SoC with shared caches and memory hierarchy.
+- Spectre/Meltdown-class attacks threaten isolation between domains on shared CPUs, especially under hypervisors (ACRN, Xen, QNX Hypervisor).
+- Cache side channels could leak ADAS sensor data or cryptographic keys to a compromised IVI partition.
+- ARM big.LITTLE and DynamIQ configurations in automotive SoCs (NXP S32G, Qualcomm SA8155P) share L3 cache across heterogeneous cores.
+- AUTOSAR Adaptive applications sharing an SoC are vulnerable if cache partitioning (Intel CAT, ARM MPAM) is not enforced.
+
+### 16.3 Automotive Cryptographic Attacks (KU Leuven COSIC Group)
+
+The COSIC (Computer Security and Industrial Cryptography) research group at KU Leuven (Bart Preneel, Ingrid Verbauwhede, Benedikt Gierlichs, Flavio Garcia, Lennert Wouters) has produced the most impactful series of automotive key system attacks.
+
+**Dismantling Megamos Crypto (Garcia et al., USENIX Security 2015):**
+
+Target: Megamos transponder -- immobilizer system used across the VW Group (VW, Audi, Seat, Skoda) and other manufacturers in hundreds of millions of vehicles.
+
+Attack: Reverse-engineered the proprietary Megamos Crypto cipher. Three attacks demonstrated:
+1. Correlation attack recovering the 96-bit secret key from ~10 authentication traces.
+2. Algebraic attack reducing key space to practical brute-force.
+3. Cryptographic weakness in the cipher's LFSR structure.
+
+**Legal note:** VW obtained a UK High Court injunction delaying publication by two years (2013-2015). The court required redacting one key table. This is the most significant legal challenge to automotive security research publication.
+
+**Gone in 360 Seconds: Hijacking with Hitag2 (Garcia et al., USENIX Security 2012):**
+
+Target: NXP Hitag2 transponder -- immobilizer in millions of vehicles (Opel, Fiat, Citroen, Peugeot, Nissan, and others).
+
+Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a cryptanalytic attack requiring:
+1. Eavesdrop 4-8 authentication sessions (wireless, using Proxmark or equivalent).
+2. Offline key recovery in minutes on a laptop.
+3. Emulate the transponder to start the vehicle.
+
+**Relay and Crypto Attacks on Passive Keyless Entry (Wouters et al.):**
+
+**Tesla Model S Key Fob Cloning (IACR TCHES 2019):**
+- Tesla Model S used DST40 cipher (Texas Instruments) with a 40-bit key in the key fob.
+- 40-bit key space brute-forceable: built 6TB precomputation table (time-memory trade-off).
+- Attack: capture two authentication challenges/responses via Proxmark3 -> table lookup -> clone key fob in seconds.
+- Tesla patched via OTA: added PIN-to-drive, upgraded to more secure fob cipher.
+
+**Tesla Model X Key Fob Takeover (CCS 2021, Wouters):**
+- BLE-based firmware update mechanism in Model X key fob had no authentication.
+- Attack chain:
+  1. Wake the key fob via BLE (within ~5m of car or fob).
+  2. Push malicious firmware update to the fob via BLE (firmware downgrade, no signature verification on fob).
+  3. Extract the pairing secret from the fob's modified firmware.
+  4. Use the secret to send valid unlock/start commands to the vehicle.
+- Total attack time: ~90 seconds once setup is prepared.
+- Equipment: Raspberry Pi + CAN shield + modified key fob + BLE adapter (~$200 total).
+
+**KeeLoq Cryptanalysis (Garcia et al., 2008):**
+- KeeLoq: Microchip Technology rolling code cipher used in garage doors and some aftermarket car alarm/key systems.
+- Broke the cipher via side-channel analysis of the key fob's KeeLoq IC.
+- DPA on the key fob during transmission -> extracted device key.
+- Algebraic attack on the cipher: reduced effective key space.
+
+### 16.4 Side-Channel Testing Methodology for Automotive
+
+**Power/EM analysis workflow:**
+1. **Probe placement:** Shunt resistor on VCC/GND rail for power, or EM near-field probe over target IC.
+2. **Trigger:** GPIO pin, SPI chip-select, or pattern trigger on oscilloscope.
+3. **Trace acquisition:** Capture 1,000-100,000 traces of the target operation with known/varied inputs.
+4. **Alignment:** Time-align traces using cross-correlation or pattern matching.
+5. **Attack:** Apply CPA/DPA against hypothesized intermediate values.
+6. **Validation:** Verify recovered key against known test vectors.
+
+**Microarchitectural testing:**
+1. Identify shared resources between security domains on the automotive SoC.
+2. Test cache partitioning enforcement (Intel CAT, ARM MPAM).
+3. Measure cross-domain information leakage via Flush+Reload or Prime+Probe.
+4. Test Spectre gadget availability in kernel and hypervisor code paths.
+5. Verify RAPL/power monitoring is restricted from unprivileged contexts.
+
+### 16.5 Side-Channel and Fault Injection Threat Model
+
+| Attack | Target | Prerequisite | Impact | Repeatability |
+|--------|--------|-------------|--------|---------------|
+| DPA/CPA on HSM | AES/CMAC key during SecOC operation | Physical access + EM/power probe | SecOC key extraction | Per-ECU, 1000+ traces |
+| SPA on RSA/ECC | Secure boot signature verification | Physical access + oscilloscope | Private key recovery | Per-device, single trace possible |
+| Template attack | Any crypto operation | Identical reference device + physical access | Key recovery from few traces | Per-device family |
+| Key fob crypto (Megamos) | Immobilizer authentication | Wireless eavesdrop (Proxmark3) | Vehicle theft | Per-vehicle, minutes |
+| Key fob crypto (Hitag2) | Immobilizer authentication | Wireless eavesdrop | Vehicle theft | Per-vehicle, minutes |
+| Key fob clone (DST40) | PKES authentication | Wireless eavesdrop + precomputation | Vehicle theft | Per-vehicle, seconds |
+| Key fob BLE takeover | Firmware update mechanism | BLE proximity (~5m) | Vehicle theft | Per-vehicle, ~90 seconds |
+| Cache side channel | Cross-domain isolation | Code execution in less-trusted domain | ADAS/crypto data leak | Architecture-dependent |
+| Spectre on shared SoC | Speculative execution | Code execution in any domain | Cross-domain data read | CPU-dependent |
+
+---
+
+## 17. Equipment Reference
+
+### 17.1 Logic Analyzers
 
 | Model | Channels | Max Rate | Price |
 |-------|----------|----------|-------|
@@ -1711,7 +2005,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | Saleae Logic Pro 16 | 16 digital + 16 analog | 500 MSPS | ~$1,500 |
 | DSLogic Plus | 16 digital | 400 MSPS | ~$150 |
 
-### 15.2 Oscilloscopes
+### 17.2 Oscilloscopes
 
 | Model | Channels | Bandwidth | Price |
 |-------|----------|-----------|-------|
@@ -1719,7 +2013,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | PicoScope 4425A | 4 | 20 MHz (automotive-specific SW) | ~$1,500 |
 | Siglent SDS1204X-E | 4 | 200 MHz | ~$500 |
 
-### 15.3 Programmers
+### 17.3 Programmers
 
 | Model | Interface | Price |
 |-------|-----------|-------|
@@ -1728,7 +2022,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | Xeltek SuperPro 6100N | ZIF socket, 20K+ devices | ~$1,000-2,000 |
 | Bus Pirate | SPI/I2C/UART/1-Wire | ~$30 |
 
-### 15.4 Debug Probes
+### 17.4 Debug Probes
 
 | Model | Architectures | Price |
 |-------|---------------|-------|
@@ -1738,7 +2032,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | ST-Link V2/V3 | STM32 only | $3 (clone) / $35 |
 | PEmicro Multilink | ARM Cortex, NXP | $100-300 |
 
-### 15.5 CAN Bus Interfaces
+### 17.5 CAN Bus Interfaces
 
 | Model | Features |
 |-------|----------|
@@ -1748,7 +2042,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | Intrepid ValueCAN | Professional, multi-bus, J2534 |
 | Vector VN1610/VN1630 | Industry standard for OEM work, CANoe/CANalyzer |
 
-### 15.6 RF/Wireless
+### 17.6 RF/Wireless
 
 | Tool | Use Case |
 |------|----------|
@@ -1757,7 +2051,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | RTL-SDR | Receive-only SDR (~$25, passive monitoring) |
 | ChipWhisperer Husky | Voltage glitching, side-channel analysis |
 
-### 15.7 Bluetooth/BLE
+### 17.7 Bluetooth/BLE
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -1772,7 +2066,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | crackle (software) | BLE legacy pairing key brute-force | Free/OSS |
 | WHAD (software) | Multi-protocol wireless hacking framework | Free/OSS |
 
-### 15.8 LIN Bus Interfaces
+### 17.8 LIN Bus Interfaces
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -1782,7 +2076,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | Arduino + MCP2003/TJA1020 | DIY LIN injector (github.com/idzeravianka/linbus) | ~$10 |
 | BUSMASTER (software) | Open-source LIN/CAN frame analysis | Free/OSS |
 
-### 15.9 Automotive Ethernet
+### 17.9 Automotive Ethernet
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -1795,7 +2089,7 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | someipy (software) | Python SOME/IP library for scripted testing | Free/OSS |
 | python-doip (software) | Python DoIP client library | Free/OSS |
 
-### 15.10 EVSE / Charging Infrastructure
+### 17.10 EVSE / Charging Infrastructure
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -1803,10 +2097,36 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 | USB-CAN adapter (SWCAN modified) | SWCAN communication on Control Pilot line | ~$50-100 |
 | IEC 61851 test jig | Simulated EVSE/vehicle CP states | Custom build |
 | HomePlug Green PHY eval board | ISO 15118 PLC testing | ~$100-200 |
-| Oscilloscope (any from 15.2) | CP PWM analysis, state machine verification | See 15.2 |
-| Logic analyzer (any from 15.1) | CP/PP signal analysis, SWCAN decode | See 15.1 |
+| Oscilloscope (any from 17.2) | CP PWM analysis, state machine verification | See 17.2 |
+| Logic analyzer (any from 17.1) | CP/PP signal analysis, SWCAN decode | See 17.1 |
 
-### 15.11 Soldering/Rework
+### 17.11 Fault Injection
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| ChipWhisperer Husky | Voltage glitching + power trace capture + CPA/DPA | ~$550 |
+| ChipWhisperer Pro | Higher bandwidth capture, advanced glitching | ~$3,500 |
+| Riscure EM-FI Transient Probe | Electromagnetic fault injection with XYZ positioner | ~$5,000-10,000 |
+| ChipWhisperer CW521 EM Probe | Budget EMFI + EM side-channel capture | ~$300 |
+| Raspberry Pi Pico | DIY crowbar glitch trigger (fast GPIO, Melching methodology) | ~$4 |
+| NewAE CW308 UFO Board | Target board with swappable MCU targets | ~$250 |
+| PicoEMP (Colin O'Flynn) | Open-source EMFI tool (github.com/newaetech/PicoEMP) | ~$50 DIY |
+
+### 17.12 Side-Channel Analysis
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| ChipWhisperer Husky | Power/EM trace capture for CPA/DPA (also in 17.11) | ~$550 |
+| Riscure Inspector | Professional SCA platform (DPA, DEMA, template attacks) | $50,000+ |
+| Langer EMV-Technik probes (set) | Near-field EM probes for DEMA | ~$2,000-5,000 |
+| PicoScope 5000D | High-resolution oscilloscope for trace capture (12-bit) | ~$2,500 |
+| Lascar (software) | Ledger Python SCA library (CPA, DPA, template) | Free/OSS |
+| SCALib (software) | TU Graz SCA library, advanced leakage assessment | Free/OSS |
+| SCARED (software) | ANSSI Python SCA evaluation framework | Free/OSS |
+| Jlsca (software) | Riscure Julia SCA framework | Free/OSS |
+| ChipWhisperer Jupyter (software) | Built-in CPA/DPA/glitching tutorials | Free/OSS |
+
+### 17.13 Soldering/Rework
 
 | Equipment | Models |
 |-----------|--------|
@@ -1817,9 +2137,9 @@ Tesla Wall Connector (WiFi) ──► Alpine Infotainment System (WiFi)
 
 ---
 
-## 16. Threat Modeling Integration
+## 18. Threat Modeling Integration
 
-### 16.1 Attack Surface Map (by Domain)
+### 18.1 Attack Surface Map (by Domain)
 
 ```
 VEHICLE ATTACK SURFACES
@@ -1895,6 +2215,27 @@ VEHICLE ATTACK SURFACES
 |   +-- SSO/OAuth misconfiguration (Curry: BMW TOTP, Mercedes LDAP)
 |   +-- Client-side 2FA bypass (Curry: Subaru)
 |
++-- Fault Injection
+|   +-- Secure boot bypass via voltage glitching (Mune: ARM TrustZone verification)
+|   +-- Debug unlock via voltage glitching (Melching: RH850 programmer-disabled)
+|   +-- Linux privilege escalation via VGlitch (Timmers: kernel credential check)
+|   +-- PC corruption to RCE (Timmers: ARM program counter manipulation, FDTC 2016)
+|   +-- EMFI secure boot bypass (bypasses on-chip voltage glitch detectors)
+|   +-- Differential Fault Analysis for AES key recovery
+|   +-- OTA update signature bypass via fault during verification
+|
++-- Side Channels
+|   +-- DPA/CPA on automotive HSM (AES/CMAC key extraction during SecOC)
+|   +-- SPA on RSA/ECC secure boot (private key bit recovery from power trace)
+|   +-- Template attacks on crypto (single-trace key recovery with profiling)
+|   +-- Megamos Crypto immobilizer break (Garcia: VW Group, 96-bit key, LFSR)
+|   +-- Hitag2 immobilizer break (Garcia: 48-bit key, 4-8 eavesdropped sessions)
+|   +-- DST40 key fob clone (Wouters: Tesla Model S, 6TB precomputation table)
+|   +-- Key fob BLE firmware takeover (Wouters: Tesla Model X, 90 seconds)
+|   +-- KeeLoq rolling code DPA (Garcia: device key extraction from fob IC)
+|   +-- Cache side channels on shared SoC (Spectre/Meltdown class, IVI to ADAS)
+|   +-- Software power monitoring (Platypus: RAPL-based, no physical access)
+|
 +-- Charging Infrastructure (EVSE)
     +-- EVSE controller exploitation (Scharnowski: Tesla Wall Connector)
     +-- Control Pilot SWCAN diagnostic access (CAN ID 0x604)
@@ -1907,7 +2248,7 @@ VEHICLE ATTACK SURFACES
     +-- HomePlug Green PHY PLC interception on CP line
 ```
 
-### 16.2 Testing Procedure Template
+### 18.2 Testing Procedure Template
 
 For each attack surface, the testing procedure follows:
 
@@ -1920,6 +2261,8 @@ For each attack surface, the testing procedure follows:
 - Wireless: RF spectrum analysis, protocol identification.
 - Bluetooth: BT/BLE scan, chipset fingerprinting (Blue2thprinting), profile/GATT enumeration.
 - Web/API: subdomain enumeration, mobile app JS extraction, API route discovery.
+- Fault Injection: Power trace capture during boot (identify signature verification window), MCU power rail mapping.
+- Side Channel: Shunt resistor/EM probe placement, trigger identification, trace acquisition setup, SoC cache architecture review.
 - EVSE: CP line signal analysis, SWCAN traffic capture, hardware identification.
 
 **2. Access:**
@@ -1931,6 +2274,8 @@ For each attack surface, the testing procedure follows:
 - Wireless: signal capture, key recovery.
 - Bluetooth: KNOB/BIAS/BLUFFS protocol tests, BLE pairing capture, LMP fuzzing.
 - Web/API: authentication testing, registration flow abuse.
+- Fault Injection: Voltage glitch parameter sweep (amplitude, width, timing), EMFI coil positioning, boot mode entry.
+- Side Channel: CPA/DPA trace collection during crypto operations, key fob eavesdropping, cache timing measurements.
 - EVSE: SWCAN UDS access, SecurityAccess testing, firmware version enumeration.
 
 **3. Exploitation:**
@@ -1942,6 +2287,8 @@ For each attack surface, the testing procedure follows:
 - Wireless: replay, relay, brute-force.
 - Bluetooth: BLE relay (PaaK), firmware RCE, BT impersonation, connection hijacking.
 - Web/API: IDOR, privilege escalation, command execution.
+- Fault Injection: Secure boot bypass, debug unlock, privilege escalation, OTA signature bypass.
+- Side Channel: HSM key extraction (DPA/CPA), key fob cloning (DST40/Megamos/Hitag2), cross-domain cache leakage.
 - EVSE: firmware downgrade, signature bypass, cross-device worm propagation.
 
 **4. Validation:**
@@ -1950,7 +2297,7 @@ For each attack surface, the testing procedure follows:
 - Assess blast radius (single vehicle vs fleet-wide).
 - Test vendor mitigations.
 
-### 16.3 Key Research Sources
+### 18.3 Key Research Sources
 
 | Researcher | Domain | Key Repos / Resources |
 |-----------|--------|----------------------|
@@ -1976,9 +2323,15 @@ For each attack surface, the testing procedure follows:
 | Synacktiv | EVSE exploitation | Pwn2Own Automotive 2025, CVE-2025-8321, anti-rollback bypass |
 | Autocrypt | SOME/IP fuzzing | DEF CON Car Hacking Village, Ori greybox fuzzer |
 | Sam Curry | Web/API automotive | samcurry.net |
+| Cristofaro Mune | Secure boot fault injection | Riscure/Keysight, Hardwear.io 2017, Black Hat, RECON |
+| Niek Timmers | Voltage glitching ARM | FDTC 2016 (PC control), FDTC 2017 (Linux privesc), Riscure whitepapers |
+| Stefan Mangard | Power analysis fundamentals | "Power Analysis Attacks" (Springer 2007), TU Graz / NXP |
+| Daniel Gruss, Moritz Lipp, Michael Schwarz | Microarchitectural side channels | Meltdown, Spectre, Platypus, ZombieLoad, TU Graz IAIK |
+| Flavio Garcia | Automotive key system crypto | USENIX Security 2012 (Hitag2), 2015 (Megamos), KU Leuven COSIC |
+| Lennert Wouters | Key fob attacks | IACR TCHES 2019 (Tesla Model S DST40), CCS 2021 (Tesla Model X BLE), KU Leuven |
 | Danilo Erazo | RF/head units | `revers3everything/AutoRFKiller`, `revers3everything/hack-iRTOS` |
 
-### 16.4 Standards and Regulations
+### 18.4 Standards and Regulations
 
 | Standard | Scope |
 |----------|-------|
@@ -2006,6 +2359,10 @@ For each attack surface, the testing procedure follows:
 | ISO 15118-2 | Vehicle-to-grid PLC communication (Plug & Charge, TLS) |
 | DIN 70121 | DC fast charging communication |
 | SAE J3400 | NACS (North American Charging Standard, Tesla connector) |
+| FIPS 140-3 | Cryptographic module security levels (Level 3+: side-channel resistance) |
+| ISO 17825 | Test methods for mitigation of non-invasive attack classes (SPA, DPA, DEMA, timing) |
+| Common Criteria (ISO 15408) | Security evaluation with AVA_VAN attack potential analysis |
+| NIST SP 800-57 | Key management recommendation (key lifecycle, HSM requirements) |
 | Bluetooth Core Spec 5.4 | BR/EDR and BLE protocol (KNOB/BIAS/BLUFFS errata apply) |
 | Bluetooth Core Spec 6.0 | Channel sounding for secure ranging (BLE relay defense) |
 | UNECE R155/R156 | Vehicle cybersecurity and software update regulations |
