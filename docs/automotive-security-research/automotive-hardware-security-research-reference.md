@@ -22,8 +22,10 @@ A practitioner's reference for hardware security researchers working in automoti
 14. [EVSE/Charging Infrastructure Attack Methodology](#14-evsecharging-infrastructure-attack-methodology)
 15. [Fault Injection and Secure Boot Attack Research](#15-fault-injection-and-secure-boot-attack-research)
 16. [Side-Channel Analysis](#16-side-channel-analysis)
-17. [Equipment Reference](#17-equipment-reference)
-18. [Threat Modeling Integration](#18-threat-modeling-integration)
+17. [AV Computing Platforms and NVIDIA Jetson Security](#17-av-computing-platforms-and-nvidia-jetson-security)
+18. [Automotive Hypervisor Security Patterns](#18-automotive-hypervisor-security-patterns)
+19. [Equipment Reference](#19-equipment-reference)
+20. [Threat Modeling Integration](#20-threat-modeling-integration)
 
 ---
 
@@ -1995,9 +1997,342 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 
 ---
 
-## 17. Equipment Reference
+## 17. AV Computing Platforms and NVIDIA Jetson Security
 
-### 17.1 Logic Analyzers
+### 17.1 NVIDIA Jetson Platform Architecture
+
+The NVIDIA Jetson family is the dominant compute platform for autonomous driving development and production ADAS, running the perception, planning, and control stacks that make vehicles drive themselves.
+
+**Jetson module family (security research relevant):**
+
+| Module | CPU | GPU | Use Case |
+|--------|-----|-----|----------|
+| Jetson AGX Xavier | 8-core Carmel (ARMv8.2) | 512-core Volta | L2+ ADAS dev, robotaxi prototyping |
+| Jetson AGX Orin | 12-core Cortex-A78AE (lockstep-capable) | 2048-core Ampere | L2+/L4 ADAS production, AV compute |
+| Jetson Orin NX | 8-core Cortex-A78AE | 1024-core Ampere | Mid-range ADAS, sensor processing |
+| Jetson Orin Nano | 6-core Cortex-A78AE | 512-core Ampere | Edge inference, low-cost ADAS |
+
+**NVIDIA DRIVE platform (automotive-grade Jetson):**
+
+| Platform | Configuration | Target |
+|----------|---------------|--------|
+| DRIVE AGX Orin | Dual Orin SoCs, ASIL-D certified paths | L2+/L4 production vehicles |
+| DRIVE Thor | Next-gen centralized compute (2000 TOPS), Blackwell GPU arch | L4 robotaxi, centralized vehicle computer |
+| DRIVE Hyperion | Full AV reference platform (compute + sensors + software) | Development and validation |
+
+**Boot chain (Jetson AGX Orin):**
+```
+BootROM (mask ROM, immutable)
+  -> MB1 (Microboot1, runs on BPMP-FW / Boot and Power Management Processor)
+    -> MB2 (Microboot2, ARM Cortex-R5 or A78AE boot core)
+      -> TOS / OP-TEE (Trusted OS in ARM TrustZone Secure World)
+        -> CBoot / UEFI (bootloader in Normal World)
+          -> Linux kernel / DriveOS (QNX on DRIVE platform)
+```
+
+**Security features:**
+- **PKC Secure Boot:** RSA-2048 or RSA-3072 chain of trust. Public key hash burned into ODM fuses. Each boot stage verifies the next stage's signature against the fused key hash.
+- **SBK (Secure Boot Key):** AES-256 key burned into fuses for firmware encryption-at-rest. Prevents offline firmware analysis without key extraction.
+- **Trusty / OP-TEE:** ARM TrustZone TEE for key storage, DRM, secure operations. Runs alongside Normal World OS.
+- **Debug authentication:** JTAG/debug access gated by authentication certificate chain. Debug fuse disables unauthenticated debug in production.
+- **ODM production fuse lock:** One-time programmable fuses that lock boot security configuration. Once blown, cannot be reverted.
+
+### 17.2 Jetson Boot Chain Security Research (Berard & Music, Quarkslab/Synacktiv)
+
+David Berard and Vincent Music (Quarkslab, later Synacktiv) presented the definitive Jetson security research at OffensiveCon 2023 and SSTIC 2023: "A Deep Dive into the Security of NVIDIA Jetson."
+
+**Methodology:**
+1. **Boot chain mapping:** Identify every stage and its trust boundary. Enumerate which stages are ROM-based (immutable) vs flash-based (mutable).
+2. **Recovery mode analysis:** Jetson's USB Recovery Mode (RCM/APX) is a BootROM-level USB interface activated by holding the recovery button during power-on. It accepts signed payloads for flashing.
+3. **Parser attack surface:** MB1 and MB2 parse device tree blobs (DTB), BCT (Boot Configuration Table), and other binary structures. Parser bugs in these stages execute before signature verification completes on some configurations.
+4. **CBoot/UEFI analysis:** CBoot (legacy) and UEFI (Orin+) are large codebases with standard bootloader attack surface -- file system parsing, image loading, device tree handling.
+
+**Key findings:**
+- **RCM as persistent attack surface:** Even on production-fused devices, the RCM USB interface remains active. While it only accepts signed payloads, the RCM handler itself is BootROM code that parses USB descriptors and binary headers -- any parser bug here is unfixable.
+- **MB1/MB2 device tree parsing:** Buffer overflow vulnerabilities in device tree blob parsing. The DTB is loaded from flash before full signature chain completion in certain boot flows, creating a window for attack from modified flash contents.
+- **Secure boot bypass chain:** On pre-Orin platforms (Xavier), demonstrated a chain: flash modification -> parser bug in early boot -> code execution before PKC verification -> persistent compromise despite secure boot being enabled.
+- **CBoot vulnerabilities:** Multiple memory corruption bugs in CBoot's filesystem and image handling code. UEFI replacement on Orin addresses some but introduces the standard UEFI attack surface (efivar, capsule update, runtime services).
+
+**Fault injection angle (connects to Section 15):**
+- Orin's Cortex-A78AE cores run in split-lock or lockstep mode. Lockstep provides redundancy against single-event upsets but does NOT protect against deliberate fault injection where both cores receive the same glitch.
+- BPMP (Cortex-R5) runs MB1 as a single core -- standard voltage/EMFI glitching applies (see Timmers methodology, Section 15.3).
+- PKC signature verification in MB1 is the primary fault injection target: glitch the RSA verification return value to accept a modified MB2.
+
+### 17.3 NVIDIA DRIVE Platform Security Architecture
+
+DRIVE platforms add automotive-grade features on top of Jetson silicon:
+
+**DriveOS architecture:**
+- **Hypervisor layer:** QNX Hypervisor (see Section 18) partitions the SoC into safety and non-safety domains.
+- **Safety domain:** QNX RTOS running ASIL-D certified perception/planning (lockstep Cortex-A78AE cores, ECC memory).
+- **Linux/Android guest:** IVI, connectivity, OTA update client -- treated as untrusted.
+- **GPU partitioning:** Multi-Instance GPU (MIG) on Orin/Thor allows hardware-isolated GPU slices per VM. Critical for ensuring compromised IVI cannot read ADAS neural network inference data via shared GPU memory.
+
+**Inter-SoC communication (dual-Orin DRIVE AGX):**
+- Two Orin SoCs connected via high-speed NVLink or PCIe fabric.
+- Primary/secondary architecture: one SoC handles sensor input pipeline, the other runs planning/control.
+- Security boundary: a compromised secondary SoC can send malicious planning outputs to the primary SoC's actuator interface.
+- Communication integrity: NVLink does not provide cryptographic authentication -- relies on the hypervisor and hardware isolation for security.
+
+### 17.4 AV Sensor Stack Attack Surface
+
+**Physical sensor attacks (direct relevance to AV board security):**
+
+| Sensor | Attack | Research | Equipment |
+|--------|--------|----------|-----------|
+| Camera | Adversarial patches (stop signs, lane markers) | Eykholt et al. 2018 "Robust Physical-World Attacks on Deep Learning" | Printed patches, projector |
+| Camera | Blinding / saturation | Petit & Shladover 2015 "Potential Cyberattacks on Automated Vehicles" | Laser pointer, IR LED array |
+| LiDAR | Spoofing (inject phantom objects) | Cao et al. 2019 "Adversarial Objects Against LiDAR-Based AV Systems" (USENIX Security) | Laser + pulse generator (~$500) |
+| LiDAR | Relay/replay attack | Shin et al. 2017 "Illusion and Dazzle" | Photodetector + laser |
+| Radar | Ghost target injection | Chauhan et al. 2014 "Platform for Automotive Radar Spoofing" | SDR + RF amplifier |
+| Ultrasonic | Jamming / spoofing | Yan et al. 2016 "Can You Trust Autonomous Vehicles" | Ultrasonic transducer (~$10) |
+| GNSS/GPS | Spoofing (route deviation) | Humphreys et al. 2008 (UT Austin), Regulus Cyber 2019 (Tesla) | HackRF + GPS-SDR-SIM (~$300) |
+| IMU | Acoustic injection (resonant frequency) | Tu et al. 2018 "Injected and Delivered: Fabricating Implicit Control over Actuation Systems" | Speaker at resonant freq |
+
+**Sensor fusion confusion:**
+- Multi-sensor fusion (camera + LiDAR + radar) is designed for redundancy but creates attack opportunities when sensors disagree.
+- Inject a phantom object on LiDAR that is invisible to camera: the fusion algorithm must decide whether to trust the LiDAR or camera. Different fusion strategies (early fusion, late fusion, mid-level) have different failure modes.
+- Research: Cao et al. 2021 "Invisible for both Camera and LiDAR" (CVPR) -- simultaneous physical-domain attack fooling both modalities.
+
+### 17.5 AV Platform Debug and Development Interfaces
+
+**Attack surfaces specific to Jetson/DRIVE boards:**
+
+| Interface | Location | Security State | Attack Use |
+|-----------|----------|---------------|------------|
+| USB Recovery Mode (RCM) | Micro-USB / USB-C | Always active (BootROM) | Signed payload delivery, parser attack surface |
+| JTAG (cJTAG/SWD) | 10-pin header or test points | Fuse-gated (debug auth) | Full system debug if unfused or auth bypassed |
+| UART debug console | 40-pin header pins 8/10 | Often enabled in dev, disabled in prod | U-Boot/kernel shell, boot log analysis |
+| eMMC / UFS direct access | BGA pads (requires rework) | No auth (physical access = read/write) | Firmware extraction, modification before boot |
+| PCIe | M.2 / standard connector | DMA-capable | DMA attacks against host memory, IOMMU bypass |
+| Ethernet (management) | RJ45 | SSH/serial-over-LAN in dev | Network-based access to dev builds |
+| SPI flash (boot) | SOIC-8/16 on carrier board | No auth (physical) | BCT/bootloader modification |
+
+**Production lock-down gaps:**
+- Developer kits ship with debug UART active, JTAG unfused, and RCM accepting unsigned payloads. Production fusing locks these down, but many OEM prototypes and early production units have incomplete fusing.
+- ODM fuse lock is irreversible: a single mistake in the fuse configuration bricks the module. This creates incentive for OEMs to delay fusing, leaving debug interfaces open longer than intended.
+- eMMC/UFS physical access bypasses all software security: an attacker who desolders the storage can read/modify firmware regardless of secure boot configuration.
+
+### 17.6 Key AV Security Research Talks and Publications
+
+| Researcher / Group | Topic | Venue | Key Finding |
+|-------------------|-------|-------|-------------|
+| David Berard & Vincent Music (Quarkslab/Synacktiv) | Jetson boot chain exploitation | OffensiveCon 2023, SSTIC 2023 | MB1/MB2 parser bugs, secure boot bypass on Xavier |
+| Kevin Chung (NCC Group) | NVIDIA Jetson security assessment | NCC Group blog 2022 | JTAG debug access, UART console exposure, dev-kit default security |
+| Riscure | Jetson Orin secure boot analysis | Riscure blog/whitepaper | Fault injection on BPMP MB1, PKC bypass feasibility |
+| Regulus Cyber | Tesla Autopilot GPS spoofing | 2019 demonstration | Caused route deviation via GPS spoofing on Model 3 |
+| Keen Security Lab (Tencent) | Tesla Autopilot lane recognition | REcon 2020, Black Hat USA 2020 | Adversarial examples causing lane departure, Autopilot manipulation via crafted road markings |
+| Takahiro Matsuki (Panasonic) | Vehicle SOC security analysis | escar / JSAE conferences | ADAS SoC boot security, HSM integration gaps |
+| Erazo & GoblinSec | IVI head unit firmware extraction | DEF CON CHV, YouTube | Jetson-based IVI teardown, UART/eMMC extraction |
+| Petit & Shladover | Automated vehicle cyber-physical attacks | Transportation Research Record 2015 | Taxonomy of sensor attacks on AV (camera, LiDAR, radar, GPS) |
+| Cao et al. (Michigan) | LiDAR spoofing on AV | USENIX Security 2019, CCS 2019 | Injected phantom obstacles causing emergency braking |
+| Jonathan Petit (Argus/Continental) | AV sensor security | Multiple (2015-2023) | Systematic sensor attack/defense framework |
+
+---
+
+## 18. Automotive Hypervisor Security Patterns
+
+### 18.1 Automotive Hypervisor Landscape
+
+Modern automotive SoCs consolidate multiple domains (ADAS, IVI, cluster, body control) onto a single chip. Hypervisors provide the isolation between these domains.
+
+**Type 1 (bare-metal) hypervisors used in automotive:**
+
+| Hypervisor | Vendor | Architecture | Automotive Use | Safety Cert |
+|-----------|--------|--------------|---------------|-------------|
+| QNX Hypervisor | BlackBerry QNX | Microkernel, ARM/x86 | DRIVE platform, most OEM production | ISO 26262 ASIL-D |
+| Xen on ARM | Open source (Xilinx/AMD, EPAM) | Type 1, para-virtualization | Renesas R-Car, some OEM platforms | ASIL-B (with patches) |
+| ACRN | Intel (open source) | Lightweight Type 1 | Intel-based IVI + ADAS | Pre-certification |
+| PikeOS | SYSGO | Separation kernel | Avionics crossover, some OEM | DO-178C DAL-A, ASIL-D |
+| L4Re / Fiasco.OC | Kernkonzept (TU Dresden) | L4-family microkernel | Research, some European OEM | ASIL-D (pending) |
+| COQOS Hypervisor SDK | OpenSynergy (Continental) | Virtualization layer | Continental platforms | ISO 26262 |
+| seL4 | UNSW/CSIRO (Proofcraft) | Formally verified microkernel | Research, defense, emerging automotive | Formally proven isolation |
+
+**Mixed-criticality consolidation pattern:**
+```
++-------------------------------------------------------------------+
+| SoC (e.g., Qualcomm SA8155P / NXP S32G / Renesas R-Car H3)      |
+|                                                                   |
+|  +-------------+  +-------------+  +-------------+  +---------+  |
+|  |  ADAS VM    |  |  IVI VM     |  | Cluster VM  |  | OTA VM  |  |
+|  |  QNX RTOS   |  |  Linux/     |  | QNX RTOS    |  | Linux   |  |
+|  |  ASIL-D     |  |  Android    |  | ASIL-B      |  | QM      |  |
+|  |  (trusted)  |  |  (untrusted)|  | (trusted)   |  | (QM)    |  |
+|  +------+------+  +------+------+  +------+------+  +----+----+  |
+|         |                |                |               |       |
+|  +------+----------------+----------------+---------------+----+  |
+|  |              Hypervisor (Type 1)                            |  |
+|  |   CPU scheduling, memory partitioning, interrupt routing    |  |
+|  +-------------------------------------------------------------+  |
+|                                                                   |
+|  +-------------------------------------------------------------+  |
+|  |  Hardware: ARM cores, GPU, DLA, ISP, shared L3 cache,       |  |
+|  |  DRAM controller, SMMU/IOMMU, GIC, timers                  |  |
+|  +-------------------------------------------------------------+  |
++-------------------------------------------------------------------+
+```
+
+The fundamental security question: can a compromised IVI (internet-connected, app store, browser, media codecs) reach the ADAS domain through the shared hardware?
+
+### 18.2 QNX Hypervisor Security Research
+
+QNX is the dominant automotive hypervisor, present in 175M+ vehicles (BlackBerry claim). Its microkernel architecture makes it a unique target.
+
+**Microkernel security model:**
+- Minimal kernel (~100K lines of code): only scheduling, IPC, interrupt dispatch, and memory management run in kernel mode.
+- All drivers, filesystems, networking, and services run as user-space processes with restricted privileges.
+- IPC via message passing: processes communicate through the kernel's message-passing facility, creating explicit, auditable communication channels.
+- Process-level memory protection: each process has its own virtual address space; a crash in one driver does not affect others.
+
+**Security research and CVEs:**
+
+| CVE / Research | Description | Impact | Researcher |
+|---------------|-------------|--------|------------|
+| CVE-2021-22156 (BadAlloc) | Integer overflow in memory allocator (C runtime) | RCE in affected services | Microsoft Section 52 |
+| CVE-2021-32025/32026 | Kernel IPC resource exhaustion | DoS from unprivileged process | QNX advisory |
+| Alexander Plasencia | QNX exploitation techniques | Kernel exploit methodology | Multiple conf. talks |
+| NCC Group | QNX IPC audit methodology | IPC channel enumeration, service hardening | NCC blog/whitepapers |
+| Argus Cyber Security | QNX hypervisor escape research | VM boundary testing | Argus (Continental) |
+
+**QNX-specific attack surface:**
+- **IPC message parsing:** Every QNX service receives IPC messages. A malformed message to a privileged service (e.g., `io-pkt` networking, `devc-*` serial drivers) can trigger memory corruption in that service.
+- **Resource manager interface:** QNX exposes hardware as resource managers (like `/dev/` nodes in Linux). Open, read, write, devctl calls to resource managers are IPC messages -- each is a parser attack surface.
+- **`procnto` kernel:** While small, the QNX kernel handles all IPC routing. Bugs in the kernel's message dispatch, timer handling, or scheduler are privilege escalation to hypervisor level.
+- **Adaptive partitioning:** QNX's CPU budget partitioning can be misconfigured, allowing a runaway IVI guest to starve the ADAS partition of CPU time.
+
+### 18.3 Shared Hardware Attack Vectors
+
+The hypervisor controls software isolation, but physical hardware is shared. These side channels and covert channels exist below the hypervisor's visibility.
+
+**CPU cache attacks (cross-VM):**
+
+| Attack | Shared Resource | Cross-VM? | Mitigation |
+|--------|----------------|-----------|------------|
+| Flush+Reload | Shared memory pages (KSM, shared libs) | Yes, if pages shared | Disable KSM between security domains |
+| Prime+Probe | L2/L3 cache sets | Yes, shared last-level cache | Cache partitioning (ARM MPAM, Intel CAT) |
+| Cache timing (Spectre V1) | Branch predictor, cache | Yes | Retpolines, SSBS, speculation barriers |
+| Spectre V2 (BTI) | Branch target buffer | Yes, shared BTB | SMCCC firmware calls, CSV2 |
+
+**Memory subsystem:**
+- **DRAM row buffer timing:** Shared DRAM controller means memory access timing depends on which row is currently open. Cross-VM covert channel at ~1 Mbit/s demonstrated (Pessl et al., USENIX Security 2016).
+- **Rowhammer:** Repeated access to DRAM rows can flip bits in adjacent rows. In a hypervisor context, Rowhammer from IVI guest can corrupt ADAS guest memory or hypervisor page tables. ARM ECC DRAM (required for ASIL-D) detects single-bit and corrects, but multi-bit flips remain possible.
+
+**DMA and IOMMU/SMMU:**
+- **ARM SMMU (System Memory Management Unit):** Translates and restricts DMA-capable device addresses. Each device or VM's devices are assigned to a SMMU stream ID with restricted address ranges.
+- **Misconfiguration attack:** If the SMMU is not configured to restrict a PCIe device assigned to the IVI guest, that device can DMA into ADAS memory. This is a configuration error, not a hardware bypass -- but it is common in development builds.
+- **SMMU bypass research:** Markettos et al. "Thunderclap" (NDSS 2019) demonstrated that IOMMU protections are routinely insufficient -- devices granted broad DMA access can read/write arbitrary physical memory despite nominal IOMMU presence.
+- **GPU DMA:** Automotive GPUs (NVIDIA, Imagination, ARM Mali) perform DMA to/from video memory and system memory. GPU passthrough to an untrusted VM (IVI) must use SMMU to restrict GPU DMA to that VM's memory only. MIG (Multi-Instance GPU) on NVIDIA provides hardware-level GPU partitioning.
+
+**Interrupt controller (ARM GIC):**
+- ARM GICv3/v4 supports virtual interrupts for hypervisor guests. Each VM receives only its assigned interrupts.
+- **Interrupt storm DoS:** A malicious VM generating high-frequency interrupts via a passed-through device can consume GIC bandwidth, delaying interrupt delivery to the ADAS VM. Real-time guarantee violation without memory corruption.
+- **GIC misconfiguration:** Shared Peripheral Interrupts (SPIs) incorrectly routed to the wrong VM can cause data corruption or info leak from the wrong device.
+
+### 18.4 Inter-VM Communication Security
+
+Automotive hypervisors provide controlled communication channels between VMs for legitimate cross-domain data flow (e.g., IVI displaying ADAS camera feed, cluster reading vehicle speed from ADAS).
+
+**Communication mechanisms:**
+
+| Mechanism | Description | Security Risk |
+|-----------|-------------|---------------|
+| Shared memory regions | Pre-allocated memory visible to both VMs | Buffer overflow in parser → code execution in peer VM |
+| virtio (virtual I/O) | Standardized para-virtualized device interface | virtio descriptor chain manipulation (VENOM-style) |
+| Hypervisor IPC (QNX) | QNX message-passing across VM boundary | Message format vulnerabilities |
+| Virtual Ethernet (veth/tap) | Bridged networking between VMs | Network-level attacks (ARP spoofing, IP-based exploits) |
+| SOME/IP over shared memory | Service discovery + RPC across domains | Serialization bugs, unauthorized service access |
+
+**Attack scenario -- IVI to ADAS lateral movement:**
+1. Attacker compromises IVI VM (via browser exploit, malicious media file, compromised app).
+2. IVI has legitimate shared memory channel to ADAS (e.g., for displaying camera preview).
+3. Attacker crafts malicious data in the shared memory region, exploiting a parser bug in the ADAS VM's reader.
+4. Code execution in ADAS VM with safety-critical privileges.
+
+**Defensive patterns:**
+- **Minimal cross-domain interfaces:** Reduce shared memory regions to the absolute minimum. Each region is an attack surface.
+- **Data diodes (one-way):** Camera feed flows ADAS → IVI only. IVI cannot write to ADAS shared memory.
+- **Input validation at boundary:** ADAS VM must validate all data read from shared memory as untrusted input, same rigor as external network input.
+- **Watchdog monitoring:** Independent hardware watchdog (Cortex-M safety island) monitors ADAS VM liveness and triggers safe state if ADAS stops responding.
+
+### 18.5 ARM TrustZone vs Hypervisor Isolation
+
+Automotive SoCs use both ARM TrustZone and hypervisors simultaneously. Understanding their complementary and overlapping roles is essential.
+
+**Isolation model comparison:**
+
+| Property | ARM TrustZone | Type 1 Hypervisor |
+|----------|--------------|-------------------|
+| Isolation mechanism | Hardware (bus-level filtering via TZASC/TZPC) | Software (stage-2 page tables, SMMU config) |
+| Number of domains | 2 (Secure World / Normal World) | Many (limited by memory/CPU) |
+| Performance overhead | Near-zero (hardware switch) | Low (stage-2 TLB, VMCS exits) |
+| Attack surface | TEE OS + trusted apps (small) | Hypervisor kernel + all device models (larger) |
+| Crypto key storage | Secure World fuse-derived keys | Per-VM virtual TPM or paravirtualized HSM |
+| Common automotive TEE | OP-TEE, Trusty, Kinibi (Trustonic) | N/A (hypervisor is the host, TEE is orthogonal) |
+
+**Combined automotive pattern:**
+```
++-------------------------------------------------------+
+| ARM TrustZone Secure World                            |
+| +--------------------------------------------------+  |
+| | OP-TEE / Trusty                                  |  |
+| | - HSM key derivation                             |  |
+| | - Secure boot verification                       |  |
+| | - DRM decryption                                 |  |
+| | - Secure storage (RPMB)                          |  |
+| +--------------------------------------------------+  |
++-----+---+---+-----------------------------------------+
+      |   |   |  (SMC calls)
++-----+---+---+-----------------------------------------+
+| ARM TrustZone Normal World                            |
+| +--------------------------------------------------+  |
+| | Hypervisor (QNX / Xen)                           |  |
+| | +-------------+ +-------------+ +-------------+  |  |
+| | | ADAS VM     | | IVI VM      | | Cluster VM  |  |  |
+| | | (ASIL-D)    | | (untrusted) | | (ASIL-B)    |  |  |
+| | +-------------+ +-------------+ +-------------+  |  |
+| +--------------------------------------------------+  |
++-------------------------------------------------------+
+```
+
+**Security implications:**
+- TrustZone protects keys and crypto even if the hypervisor is compromised (Secure World cannot be accessed from Normal World regardless of privilege level).
+- A hypervisor escape gives attacker EL2 (hypervisor) privilege in Normal World -- they can access all VMs but NOT TrustZone Secure World.
+- However: TEE communication from VMs goes through SMC (Secure Monitor Call) handlers. A compromised hypervisor can intercept, modify, or replay SMC calls between a VM and the TEE.
+- Research: "TruSpy" (Zhang et al., 2016) demonstrated cache side-channel from Normal World into Secure World across the TrustZone boundary on ARM -- the hardware isolation is not perfect against cache-based attacks.
+
+### 18.6 Hypervisor Security Testing Methodology
+
+**Phase 1 -- Architecture review:**
+1. Identify hypervisor type and version (QNX, Xen, ACRN, proprietary).
+2. Map all VMs: guest OS, ASIL level, assigned devices, shared memory regions, communication channels.
+3. Enumerate SMMU/IOMMU configuration: which devices are assigned to which VMs, what address ranges are permitted.
+4. Review CPU cache partitioning: is MPAM/CAT configured? Which cache ways are assigned to which VMs?
+5. Identify inter-VM communication interfaces (shared memory, virtio, virtual networks, SOME/IP).
+
+**Phase 2 -- Isolation testing:**
+1. **Memory isolation:** From each VM, attempt to map/access physical addresses belonging to other VMs or the hypervisor. Use `/dev/mem`, kernel module, or DMA-capable device.
+2. **Cache side channel:** Run Prime+Probe from IVI VM, perform crypto operation in ADAS VM, check for timing leakage across the cache.
+3. **DMA probing:** If a PCIe/USB device is passed through to the IVI VM, attempt DMA to addresses outside the VM's assigned range. Verify SMMU generates fault.
+4. **Interrupt isolation:** Generate rapid interrupts from IVI device, measure latency impact on ADAS VM's real-time task.
+5. **DRAM timing:** Measure memory access timing from IVI VM while ADAS VM accesses known addresses (row buffer side channel).
+
+**Phase 3 -- Communication interface fuzzing:**
+1. Fuzz every shared memory region's protocol from the less-trusted side (IVI → ADAS direction).
+2. Fuzz virtio descriptor chains: malformed descriptors, out-of-bounds buffer addresses, overlapping regions.
+3. Fuzz SOME/IP service calls across VM boundaries: malformed serialization, oversized payloads, rapid service (un)registration.
+4. Test hypervisor management interface: if the IVI VM can issue hypercalls, fuzz hypercall parameters.
+
+**Phase 4 -- Escape attempts:**
+1. Exploit any memory corruption found in Phase 3 to attempt code execution in the peer VM or hypervisor.
+2. Chain with SMMU bypass: if DMA device in IVI can be redirected, use it to write shellcode into ADAS VM memory.
+3. Attempt Rowhammer from IVI VM targeting hypervisor page tables or ADAS VM memory.
+4. Test TrustZone boundary: from compromised hypervisor (EL2), attempt to access Secure World memory or intercept SMC traffic.
+
+---
+
+## 19. Equipment Reference
+
+### 19.1 Logic Analyzers
 
 | Model | Channels | Max Rate | Price |
 |-------|----------|----------|-------|
@@ -2005,7 +2340,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | Saleae Logic Pro 16 | 16 digital + 16 analog | 500 MSPS | ~$1,500 |
 | DSLogic Plus | 16 digital | 400 MSPS | ~$150 |
 
-### 17.2 Oscilloscopes
+### 19.2 Oscilloscopes
 
 | Model | Channels | Bandwidth | Price |
 |-------|----------|-----------|-------|
@@ -2013,7 +2348,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | PicoScope 4425A | 4 | 20 MHz (automotive-specific SW) | ~$1,500 |
 | Siglent SDS1204X-E | 4 | 200 MHz | ~$500 |
 
-### 17.3 Programmers
+### 19.3 Programmers
 
 | Model | Interface | Price |
 |-------|-----------|-------|
@@ -2022,7 +2357,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | Xeltek SuperPro 6100N | ZIF socket, 20K+ devices | ~$1,000-2,000 |
 | Bus Pirate | SPI/I2C/UART/1-Wire | ~$30 |
 
-### 17.4 Debug Probes
+### 19.4 Debug Probes
 
 | Model | Architectures | Price |
 |-------|---------------|-------|
@@ -2032,7 +2367,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | ST-Link V2/V3 | STM32 only | $3 (clone) / $35 |
 | PEmicro Multilink | ARM Cortex, NXP | $100-300 |
 
-### 17.5 CAN Bus Interfaces
+### 19.5 CAN Bus Interfaces
 
 | Model | Features |
 |-------|----------|
@@ -2042,7 +2377,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | Intrepid ValueCAN | Professional, multi-bus, J2534 |
 | Vector VN1610/VN1630 | Industry standard for OEM work, CANoe/CANalyzer |
 
-### 17.6 RF/Wireless
+### 19.6 RF/Wireless
 
 | Tool | Use Case |
 |------|----------|
@@ -2051,7 +2386,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | RTL-SDR | Receive-only SDR (~$25, passive monitoring) |
 | ChipWhisperer Husky | Voltage glitching, side-channel analysis |
 
-### 17.7 Bluetooth/BLE
+### 19.7 Bluetooth/BLE
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2066,7 +2401,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | crackle (software) | BLE legacy pairing key brute-force | Free/OSS |
 | WHAD (software) | Multi-protocol wireless hacking framework | Free/OSS |
 
-### 17.8 LIN Bus Interfaces
+### 19.8 LIN Bus Interfaces
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2076,7 +2411,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | Arduino + MCP2003/TJA1020 | DIY LIN injector (github.com/idzeravianka/linbus) | ~$10 |
 | BUSMASTER (software) | Open-source LIN/CAN frame analysis | Free/OSS |
 
-### 17.9 Automotive Ethernet
+### 19.9 Automotive Ethernet
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2089,7 +2424,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | someipy (software) | Python SOME/IP library for scripted testing | Free/OSS |
 | python-doip (software) | Python DoIP client library | Free/OSS |
 
-### 17.10 EVSE / Charging Infrastructure
+### 19.10 EVSE / Charging Infrastructure
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2097,10 +2432,10 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | USB-CAN adapter (SWCAN modified) | SWCAN communication on Control Pilot line | ~$50-100 |
 | IEC 61851 test jig | Simulated EVSE/vehicle CP states | Custom build |
 | HomePlug Green PHY eval board | ISO 15118 PLC testing | ~$100-200 |
-| Oscilloscope (any from 17.2) | CP PWM analysis, state machine verification | See 17.2 |
-| Logic analyzer (any from 17.1) | CP/PP signal analysis, SWCAN decode | See 17.1 |
+| Oscilloscope (any from 19.2) | CP PWM analysis, state machine verification | See 19.2 |
+| Logic analyzer (any from 19.1) | CP/PP signal analysis, SWCAN decode | See 19.1 |
 
-### 17.11 Fault Injection
+### 19.11 Fault Injection
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2112,7 +2447,7 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | NewAE CW308 UFO Board | Target board with swappable MCU targets | ~$250 |
 | PicoEMP (Colin O'Flynn) | Open-source EMFI tool (github.com/newaetech/PicoEMP) | ~$50 DIY |
 
-### 17.12 Side-Channel Analysis
+### 19.12 Side-Channel Analysis
 
 | Tool | Use Case | Price |
 |------|----------|-------|
@@ -2126,7 +2461,36 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 | Jlsca (software) | Riscure Julia SCA framework | Free/OSS |
 | ChipWhisperer Jupyter (software) | Built-in CPA/DPA/glitching tutorials | Free/OSS |
 
-### 17.13 Soldering/Rework
+### 19.13 AV Platform / Jetson
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| NVIDIA Jetson AGX Orin Developer Kit | AV compute security research target | ~$1,999 |
+| NVIDIA Jetson Orin Nano Developer Kit | Budget AV compute target | ~$499 |
+| USB-A to Micro-USB/USB-C recovery cable | RCM (Recovery Mode) access | ~$5 |
+| NVIDIA SDK Manager (software) | Jetson flashing, BSP management | Free |
+| Tegra RCM tool (`fusee-launcher` / `tegrarcm++`) | RCM payload delivery, fuse reading | Free/OSS |
+| Lauterbach TRACE32 (ARM Cortex-A/R) | JTAG debug on Jetson (if unfused) | $5,000-20,000+ |
+| Bus Pirate / FlashcatUSB | SPI flash read on Jetson carrier board | ~$30-60 |
+| eMMC reader (Allsocket / SD-eMMC adapter) | Direct eMMC firmware extraction (requires BGA rework) | ~$30-150 |
+| GPS-SDR-SIM + HackRF (software+hw) | GNSS spoofing for AV sensor testing | ~$300 total |
+| Laser + pulse generator | LiDAR spoofing (Cao et al. methodology) | ~$500 |
+
+### 19.14 Hypervisor / Virtualization Testing
+
+| Tool | Use Case | Price |
+|------|----------|-------|
+| NXP S32G-VNP-EVB | Zonal gateway with Xen hypervisor support | ~$500 (NXP partner) |
+| Renesas R-Car H3 Starter Kit | Xen on ARM automotive reference | ~$800 |
+| Qualcomm SA8155P ADP | Snapdragon Ride AV platform (QNX/Linux) | OEM-only |
+| Intel ACRN (software) | Open-source automotive hypervisor for x86 | Free/OSS |
+| Xen Project (software) | Type 1 hypervisor with ARM automotive support | Free/OSS |
+| QEMU/KVM (software) | Hypervisor escape development and testing | Free/OSS |
+| Virtio-fuzz (software) | virtio descriptor chain fuzzer | Free/OSS |
+| PCILeech + FPGA (Squirrel/Screamer) | DMA attack via PCIe for IOMMU/SMMU bypass testing | ~$500-2,000 |
+| AFL++ / LibFuzzer (software) | Shared memory protocol fuzzing | Free/OSS |
+
+### 19.15 Soldering/Rework
 
 | Equipment | Models |
 |-----------|--------|
@@ -2137,9 +2501,9 @@ Attack: Hitag2 uses a 48-bit LFSR cipher with a 48-bit secret key. Developed a c
 
 ---
 
-## 18. Threat Modeling Integration
+## 20. Threat Modeling Integration
 
-### 18.1 Attack Surface Map (by Domain)
+### 20.1 Attack Surface Map (by Domain)
 
 ```
 VEHICLE ATTACK SURFACES
@@ -2236,6 +2600,37 @@ VEHICLE ATTACK SURFACES
 |   +-- Cache side channels on shared SoC (Spectre/Meltdown class, IVI to ADAS)
 |   +-- Software power monitoring (Platypus: RAPL-based, no physical access)
 |
++-- AV Compute Platform (Jetson/DRIVE)
+|   +-- RCM USB recovery mode parser attack surface (Berard/Music: BootROM handler)
+|   +-- MB1/MB2 device tree parser overflow (Berard/Music: pre-signature-verify execution)
+|   +-- CBoot/UEFI memory corruption (filesystem/image parsing)
+|   +-- Secure boot bypass via BPMP fault injection (Riscure: MB1 PKC glitch)
+|   +-- eMMC/UFS direct extraction (physical access bypasses all software security)
+|   +-- JTAG debug on unfused production units (NCC Group: common OEM gap)
+|   +-- UART debug console enabled in dev builds
+|   +-- NVLink inter-SoC communication (no crypto auth on dual-Orin DRIVE)
+|   +-- GPU memory read across MIG boundaries (misconfiguration)
+|   +-- LiDAR spoofing (Cao et al.: phantom obstacle injection)
+|   +-- Camera adversarial patches (Eykholt et al.: stop sign misclassification)
+|   +-- GPS spoofing route deviation (Regulus Cyber: Tesla Model 3)
+|   +-- Sensor fusion confusion (simultaneous multi-sensor attack)
+|
++-- Hypervisor / VM Isolation
+|   +-- Cache side channel IVI→ADAS (Prime+Probe on shared L3 cache)
+|   +-- Spectre V1/V2 cross-VM (branch predictor shared across VMs)
+|   +-- SMMU/IOMMU misconfiguration (DMA to wrong VM's memory, Thunderclap)
+|   +-- GPU passthrough DMA escape (IVI GPU accesses ADAS memory)
+|   +-- Shared memory parser exploit (IVI→ADAS lateral movement via shared region)
+|   +-- virtio descriptor chain manipulation (VENOM-style hypervisor escape)
+|   +-- QNX IPC message corruption (malformed message to privileged service)
+|   +-- QNX procnto kernel exploit (scheduler/IPC dispatch bug → EL2)
+|   +-- Interrupt storm DoS (IVI device saturates GIC, starves ADAS real-time)
+|   +-- Rowhammer cross-VM (IVI flips bits in ADAS/hypervisor page tables)
+|   +-- DRAM row buffer covert channel (~1 Mbit/s cross-VM, Pessl et al.)
+|   +-- SMC interception (compromised hypervisor replays TEE calls)
+|   +-- TrustZone cache side channel (TruSpy: Normal→Secure World leak)
+|   +-- Adaptive partitioning CPU starvation (misconfigured budget → ADAS starved)
+|
 +-- Charging Infrastructure (EVSE)
     +-- EVSE controller exploitation (Scharnowski: Tesla Wall Connector)
     +-- Control Pilot SWCAN diagnostic access (CAN ID 0x604)
@@ -2248,7 +2643,7 @@ VEHICLE ATTACK SURFACES
     +-- HomePlug Green PHY PLC interception on CP line
 ```
 
-### 18.2 Testing Procedure Template
+### 20.2 Testing Procedure Template
 
 For each attack surface, the testing procedure follows:
 
@@ -2263,6 +2658,8 @@ For each attack surface, the testing procedure follows:
 - Web/API: subdomain enumeration, mobile app JS extraction, API route discovery.
 - Fault Injection: Power trace capture during boot (identify signature verification window), MCU power rail mapping.
 - Side Channel: Shunt resistor/EM probe placement, trigger identification, trace acquisition setup, SoC cache architecture review.
+- AV Platform: Jetson module identification, fuse state check (tegra-fuse), RCM/UART/JTAG availability, eMMC layout, boot log capture.
+- Hypervisor: VM topology mapping, shared memory region enumeration, SMMU configuration dump, cache partitioning assessment, inter-VM communication interface inventory.
 - EVSE: CP line signal analysis, SWCAN traffic capture, hardware identification.
 
 **2. Access:**
@@ -2276,6 +2673,8 @@ For each attack surface, the testing procedure follows:
 - Web/API: authentication testing, registration flow abuse.
 - Fault Injection: Voltage glitch parameter sweep (amplitude, width, timing), EMFI coil positioning, boot mode entry.
 - Side Channel: CPA/DPA trace collection during crypto operations, key fob eavesdropping, cache timing measurements.
+- AV Platform: RCM payload delivery testing, MB1/MB2 DTB fuzzing, CBoot/UEFI shell access, eMMC dump and analysis, JTAG auth probe.
+- Hypervisor: Memory isolation testing (/dev/mem from each VM), DMA probing via passed-through device, cache side-channel measurement, shared memory protocol fuzzing.
 - EVSE: SWCAN UDS access, SecurityAccess testing, firmware version enumeration.
 
 **3. Exploitation:**
@@ -2289,6 +2688,8 @@ For each attack surface, the testing procedure follows:
 - Web/API: IDOR, privilege escalation, command execution.
 - Fault Injection: Secure boot bypass, debug unlock, privilege escalation, OTA signature bypass.
 - Side Channel: HSM key extraction (DPA/CPA), key fob cloning (DST40/Megamos/Hitag2), cross-domain cache leakage.
+- AV Platform: Secure boot chain bypass (MB1 glitch / DTB overflow), firmware extraction/modification, sensor spoofing (LiDAR/camera/GPS), NVLink MitM.
+- Hypervisor: VM escape via shared memory corruption, SMMU bypass DMA attack, Rowhammer page table corruption, Spectre cross-VM read, QNX IPC exploit.
 - EVSE: firmware downgrade, signature bypass, cross-device worm propagation.
 
 **4. Validation:**
@@ -2297,7 +2698,7 @@ For each attack surface, the testing procedure follows:
 - Assess blast radius (single vehicle vs fleet-wide).
 - Test vendor mitigations.
 
-### 18.3 Key Research Sources
+### 20.3 Key Research Sources
 
 | Researcher | Domain | Key Repos / Resources |
 |-----------|--------|----------------------|
@@ -2330,8 +2731,18 @@ For each attack surface, the testing procedure follows:
 | Flavio Garcia | Automotive key system crypto | USENIX Security 2012 (Hitag2), 2015 (Megamos), KU Leuven COSIC |
 | Lennert Wouters | Key fob attacks | IACR TCHES 2019 (Tesla Model S DST40), CCS 2021 (Tesla Model X BLE), KU Leuven |
 | Danilo Erazo | RF/head units | `revers3everything/AutoRFKiller`, `revers3everything/hack-iRTOS` |
+| David Berard & Vincent Music (Quarkslab/Synacktiv) | Jetson boot chain exploitation | OffensiveCon 2023, SSTIC 2023 "Deep Dive into NVIDIA Jetson Security" |
+| Kevin Chung (NCC Group) | Jetson security assessment | NCC Group blog 2022, dev-kit default security analysis |
+| Riscure | Jetson Orin secure boot FI | Riscure whitepaper, BPMP MB1 fault injection |
+| Alexander Plasencia | QNX exploitation | Multiple conference talks, QNX kernel exploit methodology |
+| Markettos et al. (Cambridge) | IOMMU/DMA attacks | NDSS 2019 "Thunderclap", PCIe DMA bypass |
+| Pessl et al. | DRAM side channels | USENIX Security 2016, row buffer covert channel |
+| Jonathan Petit (Argus/Continental) | AV sensor attacks | Systematic sensor attack/defense framework (2015-2023) |
+| Cao et al. (Michigan) | LiDAR spoofing | USENIX Security 2019, CCS 2019, phantom obstacle injection |
+| Regulus Cyber | GNSS spoofing | 2019 Tesla Autopilot GPS spoofing demonstration |
+| Keen Security Lab (Tencent) | Tesla Autopilot attacks | REcon 2020, BH USA 2020, adversarial lane marking |
 
-### 18.4 Standards and Regulations
+### 20.4 Standards and Regulations
 
 | Standard | Scope |
 |----------|-------|
@@ -2366,3 +2777,10 @@ For each attack surface, the testing procedure follows:
 | Bluetooth Core Spec 5.4 | BR/EDR and BLE protocol (KNOB/BIAS/BLUFFS errata apply) |
 | Bluetooth Core Spec 6.0 | Channel sounding for secure ranging (BLE relay defense) |
 | UNECE R155/R156 | Vehicle cybersecurity and software update regulations |
+| SAE J3016 | Levels of driving automation (L0-L5 definitions) |
+| ISO 22737 | Low-speed automated driving safety requirements |
+| UL 4600 | Safety evaluation of autonomous products (AV safety case) |
+| ARM SMMU (SMMUv3) | System Memory Management Unit specification (DMA isolation) |
+| ARM MPAM | Memory Partitioning and Monitoring (cache partitioning for mixed-criticality) |
+| GlobalPlatform TEE | Trusted Execution Environment specification (OP-TEE compliance) |
+| NIST Cybersecurity Framework | Risk-based cybersecurity management (automotive OEM adoption) |
