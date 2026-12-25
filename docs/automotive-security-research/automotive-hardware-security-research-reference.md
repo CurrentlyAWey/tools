@@ -2146,6 +2146,7 @@ Modern automotive SoCs consolidate multiple domains (ADAS, IVI, cluster, body co
 | PikeOS | SYSGO | Separation kernel | Avionics crossover, some OEM | DO-178C DAL-A, ASIL-D |
 | L4Re / Fiasco.OC | Kernkonzept (TU Dresden) | L4-family microkernel | Research, some European OEM | ASIL-D (pending) |
 | COQOS Hypervisor SDK | OpenSynergy (Continental) | Virtualization layer | Continental platforms | ISO 26262 |
+| Gunyah | Qualcomm (open source, BSD) | Capability-based microkernel at EL2 | Snapdragon SA8155P/SA8295P/SA8775P (GM, BMW, Mercedes, Stellantis) | Targeting ASIL-B/D |
 | seL4 | UNSW/CSIRO (Proofcraft) | Formally verified microkernel | Research, defense, emerging automotive | Formally proven isolation |
 
 **Mixed-criticality consolidation pattern:**
@@ -2200,7 +2201,92 @@ QNX is the dominant automotive hypervisor, present in 175M+ vehicles (BlackBerry
 - **`procnto` kernel:** While small, the QNX kernel handles all IPC routing. Bugs in the kernel's message dispatch, timer handling, or scheduler are privilege escalation to hypervisor level.
 - **Adaptive partitioning:** QNX's CPU budget partitioning can be misconfigured, allowing a runaway IVI guest to starve the ADAS partition of CPU time.
 
-### 18.3 Shared Hardware Attack Vectors
+### 18.3 Qualcomm Gunyah Hypervisor
+
+Gunyah is Qualcomm's open-source (BSD license) Type 1 hypervisor, purpose-built for Snapdragon automotive and mobile SoCs. Open-sourced 2022-2023 via `quic/gunyah-hypervisor` on GitHub. Increasingly relevant as Qualcomm's Snapdragon Digital Chassis wins production automotive sockets.
+
+**Architecture -- split-privilege design:**
+
+The key architectural difference from QNX: Gunyah separates the hypervisor core from VM management.
+
+```
+Gunyah Architecture:
++----------------------------------------------------------+
+|  Resource Manager VM (privileged Linux guest)            |
+|  - VM lifecycle management (create, destroy, configure)  |
+|  - Device assignment (passthrough, virtio backends)      |
+|  - Memory mapping between VMs                            |
+|  - Runs full Linux -- LARGE attack surface               |
++---------------------------+------------------------------+
+                            |  hypercalls (capability-gated)
++---------------------------+------------------------------+
+|  Gunyah Hypervisor Core (EL2, ~50K LOC)                 |
+|  - Capability enforcement (unforgeable integer handles)  |
+|  - Stage-2 page tables (memory isolation per VM)         |
+|  - vCPU scheduling                                       |
+|  - Doorbell dispatch (inter-VM notifications)            |
+|  - SMMU/SID configuration                                |
++----------------------------------------------------------+
+|  Hardware: Snapdragon SoC (Kryo/Cortex-A, Adreno GPU,   |
+|  Hexagon DSP, Spectra ISP, NPU)                         |
++----------------------------------------------------------+
+```
+
+**Capability-based security model:**
+- Every resource (memory region, vCPU, interrupt, doorbell, message queue) is represented by a capability -- an unforgeable integer handle scoped to the owning VM.
+- VMs can only operate on resources they hold capabilities for. The hypervisor core enforces this at every hypercall.
+- Capabilities can be delegated (a VM grants a subset of its capabilities to another VM) but cannot be forged or escalated.
+- Contrast with QNX: QNX uses POSIX-style permissions and channel IDs; Gunyah uses object capabilities -- a stricter model when implemented correctly.
+
+**Automotive deployment (Snapdragon Digital Chassis):**
+
+| SoC | Cores | Use Case | Known OEM Deployments |
+|-----|-------|----------|----------------------|
+| SA8155P | 8-core Kryo 495 (Cortex-A76 derivative) | Current-gen cockpit (IVI + cluster) | GM (Ultifi), BMW, Volvo |
+| SA8295P | 8-core Kryo (Cortex-A78 derivative) | Next-gen cockpit + ADAS L2+ | Mercedes, Stellantis, Renault |
+| SA8775P | 8-core Kryo + Hexagon NPU | High-compute ADAS + cockpit consolidation | Multiple OEM design wins |
+| SA8650P | Oryon cores (custom ARM) | Snapdragon Ride Flex (cockpit + ADAS + parking) | Announced 2024 |
+
+**Gunyah vs QNX -- security comparison:**
+
+| Aspect | QNX Hypervisor | Gunyah |
+|--------|---------------|--------|
+| TCB size | ~100K LOC (kernel) | ~50K LOC (hypervisor core) -- smaller |
+| Source availability | Proprietary (closed) | Open source (BSD, auditable) |
+| Resource management | Kernel manages everything | Delegated to Resource Manager VM (Linux guest) |
+| IPC model | Synchronous message passing | Capability-gated doorbells + shared memory grants |
+| Privilege model | POSIX-style channels + permissions | Object capabilities (unforgeable handles) |
+| Highest-value target | `procnto` kernel (~100K LOC) | Resource Manager VM (full Linux kernel + userspace) |
+| Auditability | Black-box fuzzing only | Source-guided fuzzing, static analysis, formal review |
+| CVE history | BadAlloc, IPC exhaustion, Plasencia research | Thinner public CVE history (newer, open source helps) |
+
+**Gunyah-specific attack surfaces:**
+
+1. **Resource Manager VM** -- The highest-value target. It runs a full Linux kernel with elevated Gunyah capabilities (can create/destroy VMs, assign devices, map memory). Compromising the RM = effective hypervisor escape. Attack this like any Linux privilege escalation, then abuse its Gunyah capabilities.
+
+2. **Hypercall interface** -- Each VM issues hypercalls to the Gunyah core at EL2. The hypercall handler validates capability handles and arguments. Fuzz target: invalid capability handles, out-of-range memory addresses, race conditions between concurrent hypercalls from multi-vCPU VMs.
+
+3. **Capability system implementation** -- Capabilities are integer indices into per-VM capability tables. Bugs to look for:
+   - Use-after-free: VM destroys a resource but another VM still holds a stale capability to it.
+   - TOCTOU: check capability validity, then use it -- race between check and use on multi-core.
+   - Capability table overflow/confusion: create many capabilities to exhaust table space or cause index collision.
+
+4. **Doorbell mechanism** -- Lightweight inter-VM notification (essentially a shared flag + interrupt). Abuse vectors:
+   - Timing side channel: doorbell delivery latency leaks information about peer VM state (is it running? what core?).
+   - DoS: doorbell flooding delays real-time VM interrupt delivery.
+   - Covert channel: encode data in doorbell timing between colluding VMs.
+
+5. **Shared memory grants** -- Memory sharing between VMs is done by granting a memory capability from one VM to another via the Resource Manager. If the RM's policy logic has a bug, IVI could receive a grant to ADAS memory. The grant mechanism itself (in the hypervisor core) must correctly update stage-2 page tables for both VMs atomically.
+
+6. **Qualcomm-specific hardware** -- Snapdragon SoCs have Qualcomm-proprietary components (Hexagon DSP, Adreno GPU, Spectra ISP) with their own DMA engines and firmware. If these are passed through to the IVI VM, their DMA must be properly constrained by the SMMU. Qualcomm's SMMU implementation is their own (not ARM's reference), adding a proprietary attack surface.
+
+**Research advantage -- open source:**
+- `quic/gunyah-hypervisor` on GitHub contains the full hypervisor core.
+- Linux kernel patches for Gunyah guest support are upstream (drivers/virt/gunyah/).
+- Resource Manager source available through Qualcomm's Code Aurora / GitHub.
+- This makes Gunyah one of the few automotive hypervisors where you can do source-level code review, build custom fuzzing harnesses targeting specific hypercall handlers, and trace capability enforcement logic line by line.
+
+### 18.4 Shared Hardware Attack Vectors
 
 The hypervisor controls software isolation, but physical hardware is shared. These side channels and covert channels exist below the hypervisor's visibility.
 
@@ -2228,7 +2314,7 @@ The hypervisor controls software isolation, but physical hardware is shared. The
 - **Interrupt storm DoS:** A malicious VM generating high-frequency interrupts via a passed-through device can consume GIC bandwidth, delaying interrupt delivery to the ADAS VM. Real-time guarantee violation without memory corruption.
 - **GIC misconfiguration:** Shared Peripheral Interrupts (SPIs) incorrectly routed to the wrong VM can cause data corruption or info leak from the wrong device.
 
-### 18.4 Inter-VM Communication Security
+### 18.5 Inter-VM Communication Security
 
 Automotive hypervisors provide controlled communication channels between VMs for legitimate cross-domain data flow (e.g., IVI displaying ADAS camera feed, cluster reading vehicle speed from ADAS).
 
@@ -2254,7 +2340,7 @@ Automotive hypervisors provide controlled communication channels between VMs for
 - **Input validation at boundary:** ADAS VM must validate all data read from shared memory as untrusted input, same rigor as external network input.
 - **Watchdog monitoring:** Independent hardware watchdog (Cortex-M safety island) monitors ADAS VM liveness and triggers safe state if ADAS stops responding.
 
-### 18.5 ARM TrustZone vs Hypervisor Isolation
+### 18.6 ARM TrustZone vs Hypervisor Isolation
 
 Automotive SoCs use both ARM TrustZone and hypervisors simultaneously. Understanding their complementary and overlapping roles is essential.
 
@@ -2300,7 +2386,7 @@ Automotive SoCs use both ARM TrustZone and hypervisors simultaneously. Understan
 - However: TEE communication from VMs goes through SMC (Secure Monitor Call) handlers. A compromised hypervisor can intercept, modify, or replay SMC calls between a VM and the TEE.
 - Research: "TruSpy" (Zhang et al., 2016) demonstrated cache side-channel from Normal World into Secure World across the TrustZone boundary on ARM -- the hardware isolation is not perfect against cache-based attacks.
 
-### 18.6 Hypervisor Security Testing Methodology
+### 18.7 Hypervisor Security Testing Methodology
 
 **Phase 1 -- Architecture review:**
 1. Identify hypervisor type and version (QNX, Xen, ACRN, proprietary).
@@ -2624,6 +2710,12 @@ VEHICLE ATTACK SURFACES
 |   +-- virtio descriptor chain manipulation (VENOM-style hypervisor escape)
 |   +-- QNX IPC message corruption (malformed message to privileged service)
 |   +-- QNX procnto kernel exploit (scheduler/IPC dispatch bug → EL2)
+|   +-- Gunyah Resource Manager compromise (Linux guest with elevated capabilities → VM control)
+|   +-- Gunyah hypercall handler bugs (capability validation, TOCTOU on multi-vCPU)
+|   +-- Gunyah capability use-after-free (stale handle to destroyed resource)
+|   +-- Gunyah doorbell timing side channel / DoS (inter-VM notification abuse)
+|   +-- Gunyah shared memory grant misconfiguration (IVI granted ADAS memory region)
+|   +-- Qualcomm SMMU implementation bugs (proprietary, Hexagon/Adreno DMA escape)
 |   +-- Interrupt storm DoS (IVI device saturates GIC, starves ADAS real-time)
 |   +-- Rowhammer cross-VM (IVI flips bits in ADAS/hypervisor page tables)
 |   +-- DRAM row buffer covert channel (~1 Mbit/s cross-VM, Pessl et al.)
@@ -2741,6 +2833,7 @@ For each attack surface, the testing procedure follows:
 | Cao et al. (Michigan) | LiDAR spoofing | USENIX Security 2019, CCS 2019, phantom obstacle injection |
 | Regulus Cyber | GNSS spoofing | 2019 Tesla Autopilot GPS spoofing demonstration |
 | Keen Security Lab (Tencent) | Tesla Autopilot attacks | REcon 2020, BH USA 2020, adversarial lane marking |
+| Qualcomm (QIC) | Gunyah hypervisor | `quic/gunyah-hypervisor` (GitHub, BSD), Linux upstream drivers/virt/gunyah/ |
 
 ### 20.4 Standards and Regulations
 
